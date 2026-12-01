@@ -1,5 +1,17 @@
+# Local cache, user watchlist & credentials (never commit)
 data/
+.env
+*.local
+
+# Python artifacts
 __pycache__/
-*.pyc
+*.py[cod]
+*$py.class
+.pytest_cache/
+.venv/
+venv/
+
+# macOS & packaging artifacts
 .DS_Store
 *.app/
+*.zip
