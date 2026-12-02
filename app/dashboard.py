@@ -1397,14 +1397,14 @@ def plot_kline_chart(
 
 
 def _inject_lightweight_hover_script(uid: str, n_bars: int) -> None:
-    """事件驅動式 Plotly 懸浮框位移腳本（移除原先 60fps requestAnimationFrame 輪詢，大幅降低 CPU/電力耗損）。"""
+    """事件驅動式 Plotly 懸浮框位移腳本：維持懸浮框與滑鼠指標距離約 10 根 K 棒，且閒置時零 CPU 輪詢。"""
     components.html(
         f"""<!-- {uid} --><script>
         (function() {{
             const pWin = window.parent;
             const pDoc = pWin.document;
             pWin.__jhNBars = {int(n_bars)};
-            pWin.__jhGapBars = 11.0;
+            pWin.__jhGapBars = 10.0;
 
             function shiftHoverBox(plotEl) {{
                 if (!plotEl || !plotEl.isConnected) return;
@@ -1419,15 +1419,24 @@ def _inject_lightweight_hover_script(uid: str, n_bars: int) -> None:
                 const dragBBox = dragRect.getBBox();
                 if (!dragBBox || dragBBox.width <= 10) return;
 
-                const svgWidth = parseFloat(svgEl.getAttribute('width')) || svgEl.getBoundingClientRect().width || 1000;
+                const svgRect = svgEl.getBoundingClientRect();
+                const svgWidth = parseFloat(svgEl.getAttribute('width')) || svgRect.width || 1000;
                 const nBars = Math.max(10, Number(pWin.__jhNBars) || 150);
-                const gapPx = (dragBBox.width / nBars) * (Number(pWin.__jhGapBars) || 11.0);
+                // x 軸顯示範圍為 [-1.0, nBars + 5.5]，總寬度對應 nBars + 6.5 根 K 棒
+                const barPx = dragBBox.width / (nBars + 6.5);
+                const gapPx = barPx * (Number(pWin.__jhGapBars) || 10.0);
 
                 let boxW = 360;
                 const bgRect = box.querySelector('rect.bg');
                 if (bgRect) {{
                     const wAttr = parseFloat(bgRect.getAttribute('width'));
-                    if (!isNaN(wAttr) && wAttr > 20) boxW = wAttr;
+                    if (!isNaN(wAttr) && wAttr > 20) {{
+                        boxW = wAttr;
+                    }} else {{
+                        try {{ const rb = bgRect.getBBox(); if (rb && rb.width > 20) boxW = rb.width; }} catch (e) {{}}
+                    }}
+                }} else {{
+                    try {{ const bb = box.getBBox(); if (bb && bb.width > 20) boxW = bb.width; }} catch (e) {{}}
                 }}
 
                 const tf = box.getAttribute('transform') || '';
@@ -1435,51 +1444,121 @@ def _inject_lightweight_hover_script(uid: str, n_bars: int) -> None:
                 if (!m) return;
                 const origY = (m[2] !== undefined && m[2] !== '') ? parseFloat(m[2]) : 0;
 
+                // 三層座標定位：1) plotly_hover 精準 X -> 2) spikeline SVG X -> 3) 滑鼠 clientX
                 let spikeX = (typeof plotEl.__jhExactSpikeX === 'number' && !isNaN(plotEl.__jhExactSpikeX))
                     ? plotEl.__jhExactSpikeX : null;
-                if (spikeX === null) return;
+
+                if (spikeX === null) {{
+                    const spikes = hoverLayer.querySelectorAll('.spikeline');
+                    for (let i = 0; i < spikes.length; i++) {{
+                        const sp = spikes[i];
+                        const x1 = parseFloat(sp.getAttribute('x1'));
+                        const x2 = parseFloat(sp.getAttribute('x2'));
+                        const y1 = parseFloat(sp.getAttribute('y1'));
+                        const y2 = parseFloat(sp.getAttribute('y2'));
+                        if (!isNaN(x1) && !isNaN(x2) && Math.abs(x1 - x2) < 2 && (isNaN(y1) || isNaN(y2) || Math.abs(y1 - y2) > 15)) {{
+                            spikeX = x1;
+                            break;
+                        }}
+                    }}
+                }}
+                if (spikeX === null && typeof pWin.__jhMouseClientX === 'number' && svgRect.width > 0) {{
+                    const scaleX = svgWidth / svgRect.width;
+                    spikeX = (pWin.__jhMouseClientX - svgRect.left) * scaleX;
+                }}
+                if (spikeX === null || isNaN(spikeX)) return;
 
                 const plotLeft = dragBBox.x;
                 const plotRight = dragBBox.x + dragBBox.width;
-                const preferRight = (spikeX <= plotLeft + dragBBox.width * 0.52);
+                const preferRight = (spikeX <= plotLeft + dragBBox.width * 0.50);
                 const rightX = spikeX + gapPx;
                 const leftX = spikeX - gapPx - boxW;
 
-                let targetX = preferRight
-                    ? ((rightX + boxW <= plotRight + 24) ? rightX : Math.max(4, leftX))
-                    : ((leftX >= Math.max(4, plotLeft - 24)) ? leftX : Math.min(svgWidth - boxW - 4, rightX));
+                let targetX;
+                if (preferRight) {{
+                    targetX = (rightX + boxW <= plotRight + 24) ? rightX : Math.max(4, leftX);
+                }} else {{
+                    targetX = (leftX >= Math.max(4, plotLeft - 24)) ? leftX : Math.min(svgWidth - boxW - 4, rightX);
+                }}
                 targetX = Math.max(4, Math.min(svgWidth - boxW - 4, targetX));
 
                 box.style.pointerEvents = 'none';
                 box.style.transform = 'translate(' + targetX.toFixed(1) + 'px, ' + origY.toFixed(1) + 'px)';
             }}
 
-            function bindPlots() {{
-                const plots = pDoc.querySelectorAll('.js-plotly-plot');
-                for (let i = 0; i < plots.length; i++) {{
-                    const pl = plots[i];
-                    if (!pl.isConnected || typeof pl.on !== 'function' || pl.__jhHoverBoundV5) continue;
-                    pl.__jhHoverBoundV5 = true;
+            function attachPlot(pl) {{
+                if (!pl || !pl.isConnected) return false;
+                if (!pl.__jhHoverObsV6) {{
+                    const hl = pl.querySelector('.hoverlayer');
+                    if (hl) {{
+                        pl.__jhHoverObsV6 = true;
+                        const obs = new MutationObserver(function() {{
+                            shiftHoverBox(pl);
+                        }});
+                        obs.observe(hl, {{ childList: true, subtree: true, attributes: true, attributeFilter: ['transform'] }});
+                    }}
+                }}
+                if (typeof pl.on === 'function' && !pl.__jhHoverBoundV6) {{
+                    pl.__jhHoverBoundV6 = true;
                     pl.on('plotly_hover', function(d) {{
                         if (d && d.points && d.points[0] && d.points[0].xaxis) {{
+                            const pt = d.points[0];
                             const dr = pl.querySelector('rect.nsewdrag');
                             const ox = dr ? dr.getBBox().x : 40;
-                            const px = d.points[0].xaxis.c2p(d.points[0].x);
-                            if (typeof px === 'number' && !isNaN(px)) {{
+                            let px = null;
+                            if (typeof pt.xaxis.d2p === 'function') {{
+                                const v = pt.xaxis.d2p(pt.x);
+                                if (typeof v === 'number' && !isNaN(v)) px = v;
+                            }}
+                            if (px === null && typeof pt.xaxis.c2p === 'function') {{
+                                const idx = (typeof pt.pointNumber === 'number') ? pt.pointNumber : pt.x;
+                                const v = pt.xaxis.c2p(idx);
+                                if (typeof v === 'number' && !isNaN(v)) px = v;
+                            }}
+                            if (px !== null) {{
                                 pl.__jhExactSpikeX = ox + px;
                             }}
                         }}
+                        shiftHoverBox(pl);
                         pWin.requestAnimationFrame(function() {{ shiftHoverBox(pl); }});
                     }});
                     pl.on('plotly_afterplot', function() {{
                         pl.__jhExactSpikeX = null;
+                        attachPlot(pl);
                     }});
                 }}
+                return Boolean(pl.__jhHoverBoundV6 || pl.__jhHoverObsV6);
             }}
 
-            bindPlots();
-            setTimeout(bindPlots, 150);
-            setTimeout(bindPlots, 500);
+            function bindAllPlots() {{
+                const plots = pDoc.querySelectorAll('.js-plotly-plot');
+                let found = false;
+                for (let i = 0; i < plots.length; i++) {{
+                    if (attachPlot(plots[i])) found = true;
+                }}
+                return found;
+            }}
+
+            if (!pWin.__jhGlobalHoverV6) {{
+                pWin.__jhGlobalHoverV6 = true;
+                pWin.__jhMouseClientX = null;
+                pDoc.addEventListener('mousemove', function(ev) {{
+                    pWin.__jhMouseClientX = ev.clientX;
+                    const plots = pDoc.querySelectorAll('.js-plotly-plot');
+                    for (let i = 0; i < plots.length; i++) {{
+                        const pl = plots[i];
+                        if (!pl.__jhHoverBoundV6 || !pl.__jhHoverObsV6) attachPlot(pl);
+                        if (pl.querySelector('.hoverlayer g.legend, .hoverlayer g.hovertext')) {{
+                            shiftHoverBox(pl);
+                        }}
+                    }}
+                }}, true);
+            }}
+
+            bindAllPlots();
+            [150, 500, 1200, 2500].forEach(function(ms) {{
+                setTimeout(bindAllPlots, ms);
+            }});
         }})();
         </script>""",
         height=0,
