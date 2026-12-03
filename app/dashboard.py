@@ -1288,12 +1288,7 @@ def plot_kline_chart(
             col=1,
         )
 
-    # 右側留白 padding 並一次定案座標軸與 Y 軸範圍
-    pad_cats = [" " * k for k in range(1, 7)]
-    fig.add_trace(go.Scatter(x=pad_cats, y=[None] * len(pad_cats), mode="markers", showlegend=False, hoverinfo="skip"), row=1, col=1)
-    fig.add_trace(go.Scatter(x=pad_cats, y=[None] * len(pad_cats), mode="markers", showlegend=False, hoverinfo="skip"), row=2, col=1)
-
-    all_cats = xd + pad_cats
+    # 先計算 Y 軸上下界，並加入左右邊界與右側 10 根 K 棒留白，確保最右側 K 棒完整顯示
     y_candidates_lo = [float(np.nanmin(L))]
     y_candidates_hi = [float(np.nanmax(H))]
     for arr in (M5, M10, M20):
@@ -1302,6 +1297,37 @@ def plot_kline_chart(
     ylo, yhi = min(y_candidates_lo), max(y_candidates_hi)
     yspan = max(yhi - ylo, yhi * 0.02, 0.5)
     vol_max = float(np.nanmax(V)) if len(V) > 0 else 0.0
+    y_mid = (ylo + yhi) * 0.5
+
+    pad_right_n = 10
+    pad_cats = [" " * k for k in range(1, pad_right_n + 1)]
+    # 使用透明錨點確保即使雙擊重置座標軸也不會裁切最右側 K 棒
+    fig.add_trace(
+        go.Scatter(
+            x=pad_cats,
+            y=[y_mid] * len(pad_cats),
+            mode="markers",
+            marker=dict(size=1, opacity=0),
+            showlegend=False,
+            hoverinfo="skip",
+        ),
+        row=1,
+        col=1,
+    )
+    fig.add_trace(
+        go.Scatter(
+            x=pad_cats,
+            y=[0.0] * len(pad_cats),
+            mode="markers",
+            marker=dict(size=1, opacity=0),
+            showlegend=False,
+            hoverinfo="skip",
+        ),
+        row=2,
+        col=1,
+    )
+
+    all_cats = xd + pad_cats
 
     # 盤後次一交易日建議卡片 HTML
     banner_html = ""
@@ -1370,6 +1396,7 @@ def plot_kline_chart(
             f"<div style='font-size:13.5px;color:#374151;'>{c_body}</div></div>"
         )
 
+    x_range = [-2.5, len(xd) + pad_right_n - 0.5]
     fig.update_layout(
         title=dict(
             text=f"<b>{stock_id} {stock_name} — 朱家泓 K線趨勢與關鍵點位實戰分析圖</b>",
@@ -1379,8 +1406,27 @@ def plot_kline_chart(
             xanchor="left",
             yanchor="top",
         ),
-        xaxis=dict(type="category", categoryorder="array", categoryarray=all_cats, range=[-1.0, len(xd) + 5.5], autorange=False, matches="x2", showticklabels=False),
-        xaxis2=dict(type="category", categoryorder="array", categoryarray=all_cats, range=[-1.0, len(xd) + 5.5], autorange=False, matches="x", tickmode="auto", nticks=10, tickangle=0, showticklabels=True),
+        # 避免 xaxis 與 xaxis2 循環 matches 造成 Plotly 忽略 range 並裁切最右側 K 棒
+        xaxis=dict(
+            type="category",
+            categoryorder="array",
+            categoryarray=all_cats,
+            range=x_range,
+            autorange=False,
+            matches="x2",
+            showticklabels=False,
+        ),
+        xaxis2=dict(
+            type="category",
+            categoryorder="array",
+            categoryarray=all_cats,
+            range=x_range,
+            autorange=False,
+            tickmode="auto",
+            nticks=10,
+            tickangle=0,
+            showticklabels=True,
+        ),
         xaxis_rangeslider_visible=False,
         height=660,
         template="plotly_white",
@@ -1388,11 +1434,11 @@ def plot_kline_chart(
         dragmode=False,
         hoverlabel=dict(bgcolor="rgba(255, 255, 255, 0.85)", bordercolor="rgba(100, 116, 139, 0.55)", font=dict(color="#111827", size=12)),
         legend=dict(orientation="h", yanchor="bottom", y=1.01, xanchor="left", x=0),
-        margin=dict(l=40, r=36, t=125, b=45),
-        uirevision=f"jh_kline_{stock_id}_{n}_{xd[-1] if xd else ''}_{sync_ver}",
+        margin=dict(l=55, r=55, t=125, b=50),
+        uirevision=f"jh_kline_v2_{stock_id}_{n}_{xd[-1] if xd else ''}_{sync_ver}",
     )
-    fig.update_yaxes(title_text="股價 (元)", range=[ylo - yspan * 0.12, yhi + yspan * 0.16], autorange=False, row=1, col=1)
-    fig.update_yaxes(title_text="成交量", range=[0, vol_max * 1.22] if vol_max > 0 else None, autorange=(vol_max <= 0), row=2, col=1)
+    fig.update_yaxes(title_text="股價 (元)", range=[ylo - yspan * 0.16, yhi + yspan * 0.22], autorange=False, row=1, col=1)
+    fig.update_yaxes(title_text="成交量", range=[0, vol_max * 1.25] if vol_max > 0 else None, autorange=(vol_max <= 0), row=2, col=1)
     return fig, banner_html, max(10, n)
 
 
@@ -1422,8 +1468,8 @@ def _inject_lightweight_hover_script(uid: str, n_bars: int) -> None:
                 const svgRect = svgEl.getBoundingClientRect();
                 const svgWidth = parseFloat(svgEl.getAttribute('width')) || svgRect.width || 1000;
                 const nBars = Math.max(10, Number(pWin.__jhNBars) || 150);
-                // x 軸顯示範圍為 [-1.0, nBars + 5.5]，總寬度對應 nBars + 6.5 根 K 棒
-                const barPx = dragBBox.width / (nBars + 6.5);
+                // x 軸顯示範圍為 [-2.5, nBars + 9.5]，總寬度對應 nBars + 12.0 根 K 棒
+                const barPx = dragBBox.width / (nBars + 12.0);
                 const gapPx = barPx * (Number(pWin.__jhGapBars) || 10.0);
 
                 let boxW = 360;
