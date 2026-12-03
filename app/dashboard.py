@@ -69,6 +69,10 @@ _HTTP_SESSION.mount("http://", _ADAPTER)
 # 資料前處理、還原分割與行情補齊
 # ==========================================
 def _auto_adjust_splits(df: pd.DataFrame) -> Tuple[pd.DataFrame, List[str]]:
+    """
+    偵測分割／反分割缺口並以獨立陣列副本「單次」還原分割前 OHLC（與成交量），
+    確保還原後每根 K 棒維持標準高低開收結構（low <= open/close <= high），與一般看盤軟體一致。
+    """
     if not isinstance(df, pd.DataFrame) or df.empty or len(df) < 2:
         return df, []
     df = df.copy()
@@ -78,25 +82,45 @@ def _auto_adjust_splits(df: pd.DataFrame) -> Tuple[pd.DataFrame, List[str]]:
     oc, hc, lc, cc = cmap["open"], cmap["high"], cmap["low"], cmap["close"]
     vc = cmap.get("volume")
 
-    closes = df[cc].to_numpy(dtype=float)
-    opens = df[oc].to_numpy(dtype=float)
+    # 明確使用 copy=True，避免 Pandas 2.x to_numpy() 回傳底層記憶體 View 導致二次重複縮放
+    opens = pd.to_numeric(df[oc], errors="coerce").to_numpy(dtype=float, copy=True)
+    highs = pd.to_numeric(df[hc], errors="coerce").to_numpy(dtype=float, copy=True)
+    lows = pd.to_numeric(df[lc], errors="coerce").to_numpy(dtype=float, copy=True)
+    closes = pd.to_numeric(df[cc], errors="coerce").to_numpy(dtype=float, copy=True)
+    vols = pd.to_numeric(df[vc], errors="coerce").to_numpy(dtype=float, copy=True) if vc is not None else None
+
     notes: List[str] = []
     common_ratios = (0.1, 0.125, 0.2, 0.25, 1.0 / 3.0, 0.5, 2.0, 3.0, 4.0, 5.0, 10.0)
+    adjusted = False
 
     for i in range(1, len(df)):
-        pc, co = closes[i - 1], opens[i]
-        if pc <= 0 or co <= 0 or math.isnan(pc) or math.isnan(co):
+        pc, co, cc_i = closes[i - 1], opens[i], closes[i]
+        if pc <= 0 or co <= 0 or cc_i <= 0 or math.isnan(pc) or math.isnan(co) or math.isnan(cc_i):
             continue
         r = co / pc
-        if r <= 0.65 or r >= 1.60:
+        r_close = cc_i / pc
+        # 確認開盤與收盤同方向出現分割／反分割等級跳空，避免單筆開盤異常報價誤判
+        if (r <= 0.65 and r_close <= 0.70) or (r >= 1.60 and r_close >= 1.50):
             snap = next((cr for cr in common_ratios if abs(r - cr) / cr <= 0.08), r)
-            for col in (oc, hc, lc, cc):
-                df.iloc[:i, df.columns.get_loc(col)] = df[col].iloc[:i] * snap
-            if vc is not None:
-                df.iloc[:i, df.columns.get_loc(vc)] = df[vc].iloc[:i] / snap
-            closes[:i] *= snap
             opens[:i] *= snap
+            highs[:i] *= snap
+            lows[:i] *= snap
+            closes[:i] *= snap
+            if vols is not None:
+                vols[:i] /= snap
+            adjusted = True
             notes.append(f"{str(df.index[i])[:10]}（前收 {pc:.2f} → 今開 {co:.2f}，還原係數 {snap:.4f}）")
+
+    if adjusted:
+        df[oc] = np.round(opens, 2)
+        df[hc] = np.round(highs, 2)
+        df[lc] = np.round(lows, 2)
+        df[cc] = np.round(closes, 2)
+        if vc is not None and vols is not None:
+            df[vc] = np.round(vols, 2)
+        for rk, arr in (("raw_open", df[oc]), ("raw_high", df[hc]), ("raw_low", df[lc]), ("raw_close", df[cc])):
+            if rk in cmap:
+                df[cmap[rk]] = arr
     return df, notes
 
 
@@ -426,7 +450,7 @@ def load_and_analyze_stock(
     min_swing_pct: float,
     adjust_split: bool = True,
     allow_online_sync: bool = True,
-    _v: int = 15,
+    _v: int = 16,
     _sync_ver: int = 0,
 ) -> pd.DataFrame:
     stock_list = _get_stock_list_cached()
