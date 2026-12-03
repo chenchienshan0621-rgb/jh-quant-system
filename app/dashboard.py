@@ -442,6 +442,61 @@ def _analyze_stock_core(
     return df
 
 
+def _ensure_latest_stock_synced(stock_id: str, start_date: str, market_type: str = "twse") -> bool:
+    """
+    針對單一股票立即同步最新日K與證交所／櫃買中心盤中即時報價：
+    - 若本機已有快取且涵蓋 start_date，僅增量抓取近 10 日 + MIS 即時行情（<1 秒）。
+    - 若尚無快取或快取起始日晚於 start_date，自動拉取足額歷史區間（2y / 5y / 10y）+ MIS 即時行情。
+    """
+    sid = str(stock_id or "").strip().upper()
+    if not sid:
+        return False
+
+    data_dir = Path("data")
+    data_dir.mkdir(parents=True, exist_ok=True)
+    need_full = True
+
+    try:
+        req_start = pd.Timestamp(start_date)
+    except Exception:
+        req_start = pd.Timestamp("2025-01-01")
+
+    for cand in (data_dir / "raw" / f"{sid}.csv", data_dir / f"{sid}.parquet", data_dir / f"{sid}.csv"):
+        if not cand.exists():
+            continue
+        try:
+            if cand.suffix == ".parquet":
+                df_head = pd.read_parquet(cand)
+                first_dt = pd.to_datetime(df_head.index.min()) if not df_head.empty else None
+            else:
+                df_head = pd.read_csv(cand, nrows=5)
+                d_col = next((c for c in df_head.columns if str(c).lower() in ("date", "日期")), df_head.columns[0])
+                first_dt = pd.to_datetime(df_head[d_col], errors="coerce").min()
+            if first_dt is not None and pd.notna(first_dt):
+                if getattr(first_dt, "tzinfo", None) is not None:
+                    first_dt = first_dt.tz_localize(None)
+                if first_dt <= req_start + pd.Timedelta(days=15):
+                    need_full = False
+                    break
+        except Exception:
+            continue
+
+    if need_full:
+        years_back = max(1.0, (pd.Timestamp.now() - req_start).days / 365.25)
+        range_str = "2y" if years_back <= 1.9 else ("5y" if years_back <= 4.9 else "10y")
+    else:
+        range_str = "10d"
+
+    return _sext._sync_one_ticker(
+        sid,
+        data_dir,
+        _TZ_TW,
+        market_type=market_type,
+        range_str=range_str,
+        include_live_twse=True,
+    )
+
+
 @st.cache_data(ttl=300, show_spinner=False)
 def load_and_analyze_stock(
     stock_id: str,
@@ -2025,29 +2080,36 @@ def main() -> None:
         wl_items = _load_watchlist()
         wl_map = {str(x["id"]).strip().upper(): f"{str(x['id']).strip().upper()} {x.get('name', x['id'])}" for x in wl_items if x.get("id")}
 
-        def _on_type_stock():
-            k = f"jh_stock_box_{st.session_state.get('jh_in_ver', 0)}"
-            typed = str(st.session_state.get(k, "")).strip().upper()
-            if typed:
-                st.session_state["jh_active_stock"] = typed
-                st.session_state["jh_wl_picker"] = typed if typed in wl_map else ""
-
         def _on_pick_watchlist():
             picked = str(st.session_state.get("jh_wl_picker", "")).strip().upper()
             if picked:
                 st.session_state["jh_active_stock"] = picked
                 st.session_state["jh_in_ver"] = int(st.session_state.get("jh_in_ver", 0)) + 1
+                st.session_state["_jh_force_fetch_sid"] = picked
 
         cur_ver = int(st.session_state.get("jh_in_ver", 0))
-        raw_in = st.text_input(
-            "輸入台股代號",
-            value=str(st.session_state["jh_active_stock"]),
-            max_chars=6,
-            key=f"jh_stock_box_{cur_ver}",
-            on_change=_on_type_stock,
-        )
-        stock_id = str(raw_in or st.session_state["jh_active_stock"]).strip().upper()
-        st.session_state["jh_active_stock"] = stock_id
+        with st.form("jh_stock_enter_form", clear_on_submit=False, border=False):
+            col_code, col_go = st.columns([3.4, 1.1])
+            raw_in = col_code.text_input(
+                "輸入台股代號（按 Enter 直接下載最新K線）",
+                value=str(st.session_state["jh_active_stock"]),
+                max_chars=6,
+                key=f"jh_stock_box_{cur_ver}",
+            )
+            col_go.markdown("<div style='height: 28px;'></div>", unsafe_allow_html=True)
+            submitted_code = col_go.form_submit_button("🔍", help="按 Enter 或點此立即下載最新K線", width="stretch")
+
+        typed_clean = str(raw_in or "").strip().upper()
+        if submitted_code and typed_clean:
+            st.session_state["jh_active_stock"] = typed_clean
+            st.session_state["jh_wl_picker"] = typed_clean if typed_clean in wl_map else ""
+            st.session_state["_jh_force_fetch_sid"] = typed_clean
+        elif typed_clean and typed_clean != st.session_state["jh_active_stock"]:
+            st.session_state["jh_active_stock"] = typed_clean
+            st.session_state["jh_wl_picker"] = typed_clean if typed_clean in wl_map else ""
+            st.session_state["_jh_force_fetch_sid"] = typed_clean
+
+        stock_id = str(st.session_state["jh_active_stock"]).strip().upper()
         try:
             if st.query_params.get("stock") != stock_id:
                 st.query_params["stock"] = stock_id
@@ -2265,14 +2327,26 @@ def main() -> None:
     stock_list = _get_stock_list_cached()
     name_match = stock_list[stock_list["stock_id"] == stock_id] if (not stock_list.empty and "stock_id" in stock_list.columns) else pd.DataFrame()
     stock_name = str(name_match.iloc[0]["stock_name"]) if not name_match.empty else ""
+    stock_mkt = str(name_match.iloc[0]["type"]) if (not name_match.empty and "type" in name_match.columns) else "twse"
 
     tab1, tab2, tab3 = st.tabs(["📊 個股技術診斷與K線", "🧪 歷史回測與績效分析", "🏆 每日選股排行榜"])
 
     # ==========================================
     # Tab 1: 個股技術診斷與 K 線圖
     # ==========================================
+    force_sid = st.session_state.pop("_jh_force_fetch_sid", None)
+    last_synced_key = st.session_state.get("_jh_last_synced_key")
+    need_live_sync = (force_sid == stock_id) or (last_synced_key != (stock_id, start_date))
     sync_ver = int(st.session_state.get("_jh_sync_ver", 0))
+
     with tab1:
+        if need_live_sync:
+            with st.spinner(f"🔄 正在下載 {stock_id} {stock_name} 最新 K 線與即時報價..."):
+                _ensure_latest_stock_synced(stock_id, start_date, market_type=stock_mkt)
+            sync_ver += 1
+            st.session_state["_jh_sync_ver"] = sync_ver
+            st.session_state["_jh_last_synced_key"] = (stock_id, start_date)
+
         with st.spinner(f"正在分析 {stock_id} {stock_name} 歷史K線與技術結構..."):
             df_raw = load_and_analyze_stock(
                 stock_id,
