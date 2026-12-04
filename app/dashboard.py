@@ -810,13 +810,28 @@ def _jh_safe_bg_eval(sid: str, sname: str, s_date: str, p_n: int, m_pct: float, 
         return {"id": sid, "name": sname, "close": 0.0, "score": 0.0, "signal": f"略過({ex.__class__.__name__})"}
 
 
-def _get_full_tw_scan_tickers(
-    min_vol_lots: int = 0,
-    smart_prefilter: bool = True,
-    include_etf: bool = False,
-) -> List[str]:
+_TW_TICKER_RE = re.compile(r"^(00\d{2,4}[A-Z]?|[1-9]\d{3})$")
+
+
+def _get_local_cached_ticker_set() -> set:
+    """快速掃描本機 data/ 目錄下所有已快取的合法台股／ETF 代號（含債券與主動型 ETF 如 00679B / 00980A）。"""
+    found = set()
+    droot = Path("data")
+    if not droot.exists():
+        return found
+    for f in droot.rglob("*"):
+        if f.suffix in (".parquet", ".csv"):
+            tok = f.stem.split("_")[0].strip().upper()
+            if _TW_TICKER_RE.match(tok) and tok not in DELISTED_IDS:
+                found.add(tok)
+    return found
+
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def _get_full_tw_universe_cached() -> List[str]:
+    """快取完整台灣上市＋上櫃＋ETF 全市場清單（合併證交所、櫃買中心、FinMind 與本機快取）。"""
     cache_path = Path("data/tw_all_tickers_cache.json")
-    sorted_tks: List[str] = []
+    tickers = set()
 
     if cache_path.exists():
         try:
@@ -824,12 +839,11 @@ def _get_full_tw_scan_tickers(
             if isinstance(cached, dict) and (time.time() - cached.get("ts", 0) < 7 * 86400):
                 tks = cached.get("tickers", [])
                 if len(tks) > 500:
-                    sorted_tks = [str(x).strip().upper() for x in tks if str(x).strip()]
+                    tickers.update(str(x).strip().upper() for x in tks if _TW_TICKER_RE.match(str(x).strip().upper()))
         except Exception:
             pass
 
-    if not sorted_tks:
-        tickers = set()
+    if len(tickers) <= 500:
         urls = [
             ("https://openapi.twse.com.tw/v1/opendata/t187ap03_L", "公司代號"),
             ("https://www.twse.com.tw/exchangeReport/STOCK_DAY_ALL?response=json", None),
@@ -845,16 +859,27 @@ def _get_full_tw_scan_tickers(
                     for row in js:
                         if isinstance(row, dict) and key and row.get(key):
                             code = str(row[key]).strip().upper()
-                            if re.match(r"^(00\d{2,4}[A-Z]?|[1-9]\d{3})$", code):
+                            if _TW_TICKER_RE.match(code):
                                 tickers.add(code)
                 elif isinstance(js, dict) and isinstance(js.get("data"), list):
                     for row in js["data"]:
                         if row and len(row) > 0:
                             code = str(row[0]).strip().upper()
-                            if re.match(r"^(00\d{2,4}[A-Z]?|[1-9]\d{3})$", code):
+                            if _TW_TICKER_RE.match(code):
                                 tickers.add(code)
             except Exception:
                 continue
+
+        # 併入 FinMind 清單，確保上市櫃與 ETF 不遺漏
+        try:
+            slist = _get_stock_list_cached()
+            if not slist.empty and "stock_id" in slist.columns:
+                for x in slist["stock_id"].tolist():
+                    code = str(x).strip().upper()
+                    if _TW_TICKER_RE.match(code):
+                        tickers.add(code)
+        except Exception:
+            pass
 
         tickers.update(BLUE_CHIP_POOL)
         tickers.update(["0056", "00878", "00919", "00662", "2449", "2412", "3711", "2357", "3034"])
@@ -869,47 +894,23 @@ def _get_full_tw_scan_tickers(
                     )
             except Exception:
                 pass
+        return sorted_tks
 
-    res = [t for t in sorted_tks if t not in DELISTED_IDS]
+    return sorted(tickers - DELISTED_IDS)
+
+
+def _get_full_tw_scan_tickers(
+    min_vol_lots: int = 0,
+    smart_prefilter: bool = False,
+    include_etf: bool = False,
+) -> List[str]:
+    universe = set(_get_full_tw_universe_cached()) | _get_local_cached_ticker_set()
+    res = sorted(universe - DELISTED_IDS, key=lambda x: (1 if x.startswith("00") else 0, x))
     if not include_etf:
         res = [t for t in res if not t.startswith("00")]
     if smart_prefilter and min_vol_lots > 0:
         res = [t for t in res if quick_cache_vol_ok(t, min_vol_lots)]
     return res
-
-
-def _jh_resolve_stage1_tickers(scope_label: str, min_lots: int = 0, use_prefilter: bool = True) -> List[str]:
-    lbl = str(scope_label or "")
-    if "觀察名單" in lbl:
-        items = _load_watchlist()
-        ids = [str(x.get("id", "")).strip().upper() for x in items if str(x.get("id", "")).strip()]
-        return ids or [x["id"] for x in DEFAULT_WATCHLIST]
-
-    if "本地已快取" in lbl:
-        for d_cand in (Path("data"), Path.home() / ".jh_quant_runtime" / "data"):
-            if d_cand.exists():
-                f_ids = sorted({
-                    p.stem.split("_")[0].upper()
-                    for p in d_cand.rglob("*")
-                    if p.suffix in (".parquet", ".csv") and p.stem.split("_")[0].isdigit()
-                })
-                if f_ids:
-                    return f_ids
-
-    res = _get_full_tw_scan_tickers(
-        min_vol_lots=int(min_lots or 0) if use_prefilter else 0,
-        smart_prefilter=bool(use_prefilter),
-        include_etf=True,
-    )
-    if len(res) > 20:
-        return res
-
-    slist = _get_stock_list_cached()
-    if not slist.empty and "stock_id" in slist.columns:
-        ids = sorted({str(x).strip().upper() for x in slist["stock_id"].tolist() if str(x).strip()[:4].isdigit()})
-        if len(ids) > 20:
-            return ids
-    return [x["id"] for x in DEFAULT_WATCHLIST]
 
 
 def _jh_fast_stage1_download(
@@ -928,9 +929,25 @@ def _jh_fast_stage1_download(
     slist = _get_stock_list_cached()
     mkt_map = dict(zip(slist["stock_id"].astype(str), slist["type"].astype(str))) if ("type" in slist.columns and not slist.empty) else {}
 
+    try:
+        years_back = max(1.0, (pd.Timestamp.now() - pd.Timestamp(start_dt)).days / 365.25)
+        full_range = "2y" if years_back <= 1.9 else ("5y" if years_back <= 4.9 else "10y")
+    except Exception:
+        full_range = "2y"
+
+    cached_set = _get_local_cached_ticker_set()
+
     def _dl_one(sid: str) -> bool:
         try:
-            return _sext._sync_one_ticker(sid, data_dir, _TZ_TW, market_type=mkt_map.get(sid, "twse"))
+            req_r = "10d" if sid in cached_set else full_range
+            return _sext._sync_one_ticker(
+                sid,
+                data_dir,
+                _TZ_TW,
+                market_type=mkt_map.get(sid, "twse"),
+                range_str=req_r,
+                include_live_twse=False,
+            )
         except Exception:
             return False
 
@@ -945,10 +962,10 @@ def _jh_fast_stage1_download(
         try:
             fmap = {ex.submit(_dl_one, s): s for s in batch}
             try:
-                for fut in _cf.as_completed(fmap, timeout=22.0):
+                for fut in _cf.as_completed(fmap, timeout=25.0):
                     done_n += 1
                     try:
-                        if fut.result(timeout=3.5):
+                        if fut.result(timeout=4.0):
                             ok_n += 1
                         else:
                             skip_n += 1
@@ -2279,43 +2296,22 @@ def main() -> None:
             bar_by_bar_lookback=bbb_lb_sb,
         )
 
-        # 背景選股掃描器與兩段式批次下載（位於參數之後，確保吃到正確的 start_date 與 strat_cfg）
+        # 觀察名單背景健檢（與右側全市場選股排行榜明確區隔，避免操作混淆）
         bg_snap = _JH_BG_SCANNER.snapshot()
-        with st.expander("⚡ 背景選股掃描（切K線不中斷）", expanded=bool(bg_snap["running"])):
+        with st.expander(f"⚡ 觀察名單背景健檢（{len(wl_items)}檔｜切K線不中斷）", expanded=bool(bg_snap["running"])):
+            st.caption("僅針對「我的觀察名單」於背景快速評分；全市場批次下載與選股請至右側「🏆 每日選股排行榜」分頁操作。")
             st.caption(bg_snap["status_msg"])
             if bg_snap["total"] > 0:
                 st.progress(min(1.0, max(0.0, bg_snap["progress"] / max(1, bg_snap["total"]))))
-            if st.button("🚀 啟動背景選股掃描", key="jh_bg_scan_start", width="stretch", disabled=bool(bg_snap["running"])):
+            if st.button("🚀 啟動觀察名單背景健檢", key="jh_bg_scan_start", width="stretch", disabled=bool(bg_snap["running"])):
                 wl_bg = _load_watchlist()
                 _JH_BG_SCANNER.start(
                     wl_bg,
                     lambda s, n: _jh_safe_bg_eval(s, n, start_date, int(pivot_n), float(min_swing_pct), strat_cfg),
                 )
-                st.info("⚡ 背景掃描已在背景啟動，切換股票或重新整理皆不會中斷")
+                st.info("⚡ 已在背景啟動觀察名單健檢，切換個股 K 線不會中斷")
             if bg_snap["results"]:
                 st.dataframe(bg_snap["results"], width="stretch", hide_index=True)
-
-        with st.expander("📥 階段一：先下載資料／階段二：純本機掃描", expanded=False):
-            st.caption("先批次同步最新日K至本機 data/，再到右側「每日選股排行榜」關閉連線更新執行純本機掃描。")
-            dl_scope = st.selectbox(
-                "下載清單範圍",
-                ["🌐 全市場上市櫃股票", "💾 本地已快取股票", f"📌 我的觀察名單（{len(wl_items)}檔）"],
-                index=0,
-                key="jh_dl_scope_v3",
-            )
-            dl_prefilter = st.checkbox("⚡ 僅下載 20 日均量達標股（依主畫面門檻）", value=True, key="jh_dl_prefilter_v3")
-            if st.button("📥 立即批次下載所選清單資料", key="jh_batch_dl_btn_v3", width="stretch"):
-                dl_syms = _jh_resolve_stage1_tickers(
-                    dl_scope,
-                    min_lots=int(st.session_state.get("jh_min_lots", 200) or 0),
-                    use_prefilter=bool(dl_prefilter),
-                )
-                dl_status = st.empty()
-                dl_prog = st.progress(0.0)
-                dl_status.caption(f"⏳ 準備下載共 {len(dl_syms)} 檔標的...")
-                ok_n, err_n = _jh_fast_stage1_download(dl_syms, start_date, progress_bar=dl_prog, status_box=dl_status)
-                st.cache_data.clear()
-                st.success(f"✅ 下載完成（共 {len(dl_syms)} 檔）：成功 {ok_n} 檔、略過 {err_n} 檔")
 
         if st.button("🔄 立即抓取今日最新K線", width="stretch"):
             _sext.quick_sync_active(active_stock_id=stock_id)
@@ -2562,53 +2558,137 @@ def main() -> None:
                     st.info("此參數設定在回測期間內未觸發完整買賣交易。")
 
     # ==========================================
-    # Tab 3: 每日選股排行榜（高併發加速版）
+    # Tab 3: 每日選股排行榜（統一兩步驟：步驟一準備資料 → 步驟二高併發掃描）
     # ==========================================
     with tab3:
         st.subheader("🏆 每日技術分析選股排行榜")
-        scan_mode = st.radio(
-            "選擇掃描範圍",
+        st.caption("統一於此頁管理「選股名單 → 資料下載 → 條件掃描」，避免左右兩邊選項衝突而漏掃標的。")
+
+        # --- 區塊一：選擇掃描範圍（單一真相來源） ---
+        st.markdown("#### ① 選擇選股範圍與資料完整度")
+        sc_col1, sc_col2 = st.columns([2.6, 1.2])
+        scan_mode = sc_col1.radio(
+            "掃描標的範圍",
             [
-                "精選代表性自選股池 (15檔快速測試)",
+                "🌐 台灣全市場（上市＋上櫃）",
                 "📌 我的觀察名單",
-                "掃描所有本地已快取股票",
-                "🌐 台灣全市場所有股票 (上市+上櫃約1,800+檔)",
-                "自訂輸入股票代號清單",
+                "💾 僅掃描本機已快取股票",
+                "✏️ 自訂股票代號清單",
             ],
             horizontal=True,
+            key="jh_tab3_scan_mode",
         )
+        include_etf_ui = sc_col2.checkbox(
+            "📈 一併納入 00xxx ETF",
+            value=False,
+            key="screener_include_etf",
+            help="同時控制「步驟一下載」與「步驟二掃描」是否納入所有 00xxx ETF（含債券與主動型 ETF）。",
+        )
+        exclude_non_stock = not include_etf_ui
 
         custom_input = ""
-        if scan_mode == "自訂輸入股票代號清單":
-            custom_input = st.text_input("請輸入代號（以逗號分隔）", value="2330, 3005, 6147, 3213, 3416, 1537, 2454, 2382")
-        elif scan_mode == "🌐 台灣全市場所有股票 (上市+上櫃約1,800+檔)":
-            st.checkbox("⚡ 智慧量能初篩加速（跳過低於均量門檻冷門股）", value=True, key="full_tw_fast_vol")
+        if scan_mode == "✏️ 自訂股票代號清單":
+            custom_input = st.text_input(
+                "請輸入代號（以逗號分隔，預設為 15 檔精選代表股池）",
+                value=", ".join(BLUE_CHIP_POOL),
+                key="jh_tab3_custom_input",
+            )
 
-        cur_c1, cur_c2, cur_c3 = st.columns([1.25, 1.15, 1.15])
+        # 即時解析本次目標清單與本機覆蓋率（下載與掃描完全共用同一份清單）
+        local_cached_set = _get_local_cached_ticker_set()
+        if scan_mode == "🌐 台灣全市場（上市＋上櫃）":
+            scope_targets = _get_full_tw_scan_tickers(min_vol_lots=0, smart_prefilter=False, include_etf=include_etf_ui)
+        elif scan_mode == "📌 我的觀察名單":
+            scope_targets = [x["id"] for x in _load_watchlist()]
+            if exclude_non_stock:
+                scope_targets = [x for x in scope_targets if not str(x).startswith("00")]
+        elif scan_mode == "💾 僅掃描本機已快取股票":
+            scope_targets = sorted(local_cached_set, key=lambda x: (1 if x.startswith("00") else 0, x))
+            if exclude_non_stock:
+                scope_targets = [x for x in scope_targets if not str(x).startswith("00")]
+        else:
+            scope_targets = [x.strip().upper() for x in re.split(r"[,，\s]+", custom_input) if x.strip()]
+            if exclude_non_stock:
+                scope_targets = [x for x in scope_targets if not str(x).startswith("00")]
+
+        scope_targets = [t for t in scope_targets if t not in DELISTED_IDS]
+        cached_in_scope = [t for t in scope_targets if t in local_cached_set]
+        missing_in_scope = [t for t in scope_targets if t not in local_cached_set]
+
+        k1, k2, k3 = st.columns(3)
+        k1.metric("📋 本次目標名單總數", f"{len(scope_targets):,} 檔")
+        k2.metric("💾 本機已快取資料", f"{len(cached_in_scope):,} 檔")
+        k3.metric("⏳ 尚未下載至本機", f"{len(missing_in_scope):,} 檔")
+
+        # --- 步驟一：本機資料準備（永遠與上方所選範圍 100% 一致） ---
+        if missing_in_scope:
+            st.warning(
+                f"💡 目前目標名單共 **{len(scope_targets):,}** 檔，其中 **{len(missing_in_scope):,}** 檔尚未下載至本機。"
+                "建議先點下方「📥 補下載未快取標的」補齊，再用「純本機極速掃描」即可完整納入所有股票！"
+            )
+        dl_b1, dl_b2 = st.columns(2)
+        btn_dl_missing = dl_b1.button(
+            f"📥 步驟一：僅補下載尚未快取的 {len(missing_in_scope):,} 檔" if missing_in_scope else "✅ 本清單已全數下載至本機",
+            key="jh_tab3_dl_missing",
+            disabled=(len(missing_in_scope) == 0),
+            width="stretch",
+        )
+        btn_dl_all = dl_b2.button(
+            f"🔄 步驟一：將本清單全部 {len(scope_targets):,} 檔更新至最新日K",
+            key="jh_tab3_dl_all",
+            disabled=(len(scope_targets) == 0),
+            width="stretch",
+        )
+
+        if btn_dl_missing or btn_dl_all:
+            dl_list = missing_in_scope if btn_dl_missing else scope_targets
+            dl_status = st.empty()
+            dl_prog = st.progress(0.0)
+            dl_status.caption(f"⏳ 開始批次下載／同步共 {len(dl_list):,} 檔標的（12 執行緒分批併發）...")
+            ok_n, err_n = _jh_fast_stage1_download(dl_list, start_date, progress_bar=dl_prog, status_box=dl_status)
+            st.cache_data.clear()
+            st.success(f"✅ 步驟一資料準備完成（共 {len(dl_list):,} 檔）：成功 {ok_n:,} 檔、略過/無資料 {err_n:,} 檔。請接著執行下方「步驟二」掃描！")
+            st.rerun()
+
+        st.markdown("---")
+        st.markdown("#### ② 設定篩選條件並執行掃描")
+
+        # 清楚二選一的資料來源模式
+        data_fetch_mode = st.radio(
+            "資料讀取模式",
+            [
+                "⚡ 純本機快取極速掃描（推薦：不連網，數秒掃完已下載標的）",
+                "🌐 邊掃邊連線補抓／更新（自動補下載缺漏股，全市場耗時較長）",
+            ],
+            horizontal=True,
+            key="jh_tab3_fetch_mode",
+        )
+        auto_update_ui = data_fetch_mode.startswith("🌐")
+
+        col_s1, col_s2, col_s3 = st.columns(3)
+        min_score_ui = col_s1.slider("最低技術評分篩選（0 = 不限）", 0, 90, 60, 5)
+        min_lots_ui = col_s2.number_input("最低20日均量 (張，0 = 不限)", min_value=0, max_value=500000, value=200, step=50, key="jh_min_lots")
+        use_fast_vol_prefilter = col_s3.checkbox(
+            "⚡ 純本機均量初篩加速",
+            value=False,
+            disabled=(auto_update_ui or min_lots_ui <= 0),
+            key="full_tw_fast_vol",
+            help="勾選時先讀取快取成交量欄位跳過遠低於均量門檻的冷門股；未勾選則逐檔完整計算，絕不漏算任何一檔。",
+        )
+
+        cur_c1, cur_c2 = st.columns(2)
         only_curated_sig = cur_c1.checkbox(
-            "🎯 僅顯示「精選高勝率組合（策略三＋六）」買訊",
-            value=True,
+            "🎯 僅列出買進訊號標的（精選策略三＋六／隔日站穩MA20）",
+            value=False,
             key="screener_only_curated_sig",
-            help="同步套用回測驗證規則：篩選今日觸發策略三/六，或昨日觸發且今日站穩 MA20 通過洗盤確認之標的。",
+            help="未勾選：列出所有符合評分與均量門檻的標的並由高到低排行；勾選：僅保留今日／昨日觸發精選買訊之標的。",
         )
         include_nextday_sell = cur_c2.checkbox(
             "🚨 同時列出「明日開盤賣出警戒」標的",
             value=False,
             key="screener_include_nextday_sell",
-            help="當日收盤新跌破 MA20 月線或防守停損線時，同步提示明日開盤執行賣出。",
+            help="當日收盤新跌破 MA20 月線或防守停損線時，同步列入提示明日開盤執行賣出。",
         )
-        include_etf_ui = cur_c3.checkbox(
-            "📈 一併納入 00xxx ETF（全市場約 +250 檔）",
-            value=False,
-            key="screener_include_etf",
-            help="未勾選時預設排除所有 00xxx ETF；勾選後各掃描範圍與全市場清單皆會一併納入 ETF。",
-        )
-        exclude_non_stock = not include_etf_ui
-
-        col_s1, col_s2, col_s3 = st.columns(3)
-        min_score_ui = col_s1.slider("最低技術評分篩選", 0, 90, 60, 5)
-        min_lots_ui = col_s2.number_input("最低20日均量 (張)", min_value=50, max_value=500000, value=200, step=50, key="jh_min_lots")
-        auto_update_ui = col_s3.checkbox("連線更新最新收盤資料", value=True)
 
         dt_col1, dt_col2 = st.columns([1.3, 1.7])
         screen_date_mode = dt_col1.radio(
@@ -2632,10 +2712,10 @@ def main() -> None:
 
         if screen_date_mode == "指定歷史日期（時光機回溯選股）":
             bcol1, bcol2 = st.columns(2)
-            run_daily = bcol1.button("🚀 開始執行每日選股掃描（含至今績效）", width="stretch")
-            run_hist = bcol2.button("🕰️ 執行歷史時間選股（僅歷史K線與訊號）", type="primary", width="stretch")
+            run_daily = bcol1.button(f"🚀 步驟二：執行時光機選股（含至今績效，目標 {len(scope_targets):,} 檔）", width="stretch")
+            run_hist = bcol2.button(f"🕰️ 步驟二：執行純歷史選股（僅歷史K線，目標 {len(scope_targets):,} 檔）", type="primary", width="stretch")
         else:
-            run_daily = st.button("🚀 開始執行每日選股掃描", type="primary")
+            run_daily = st.button(f"🚀 步驟二：開始掃描選股排行榜（共 {len(scope_targets):,} 檔）", type="primary", width="stretch")
             run_hist = False
 
         if run_daily or run_hist:
@@ -2650,55 +2730,19 @@ def main() -> None:
             nmap = dict(zip(slist["stock_id"].astype(str), slist[ncol].astype(str))) if (ncol and not slist.empty) else {}
             mkt_map = dict(zip(slist["stock_id"].astype(str), slist["type"].astype(str))) if ("type" in slist.columns and not slist.empty) else {}
 
-            if scan_mode == "精選代表性自選股池 (15檔快速測試)":
-                targets = list(BLUE_CHIP_POOL)
-            elif scan_mode == "📌 我的觀察名單":
-                targets = [x["id"] for x in _load_watchlist()]
-            elif scan_mode == "自訂輸入股票代號清單":
-                targets = [x.strip().upper() for x in custom_input.split(",") if x.strip()]
-            elif scan_mode == "🌐 台灣全市場所有股票 (上市+上櫃約1,800+檔)":
-                targets = _get_full_tw_scan_tickers(
-                    min_vol_lots=int(min_lots_ui),
-                    smart_prefilter=bool(st.session_state.get("full_tw_fast_vol", True)),
-                    include_etf=bool(include_etf_ui),
-                )
-            else:
-                local_ids = sorted(
-                    {
-                        f.stem.split("_")[0].upper()
-                        for f in Path("data").rglob("*")
-                        if f.suffix in (".parquet", ".csv") and f.stem.split("_")[0].isdigit()
-                    },
-                    key=lambda x: (1 if str(x).startswith("00") else 0, str(x)),
-                )
-                targets = local_ids if local_ids else list(BLUE_CHIP_POOL)
+            targets = list(scope_targets)
 
-            targets = [t for t in targets if str(t).strip().upper() not in DELISTED_IDS]
-            if exclude_non_stock:
-                targets = [t for t in targets if not str(t).startswith("00")]
-
-            # 選用：小範圍同步最新收盤 K 線
-            if auto_update_ui and screen_target_date is None and 0 < len(targets) <= 150:
-                with st.spinner(f"🔄 正在併發同步 {len(targets)} 檔最新收盤 K 線..."):
-                    ex_s = _cf.ThreadPoolExecutor(max_workers=12)
-                    try:
-                        fmap_s = {
-                            ex_s.submit(_sext._sync_one_ticker, str(c), Path("data"), _TZ_TW, mkt_map.get(str(c), "twse")): c
-                            for c in targets
-                        }
-                        try:
-                            for fut in _cf.as_completed(fmap_s, timeout=25.0):
-                                try:
-                                    fut.result(timeout=4.0)
-                                except Exception:
-                                    pass
-                        except _cf.TimeoutError:
-                            pass
-                    finally:
-                        ex_s.shutdown(wait=False, cancel_futures=True)
+            # 若選擇「邊掃邊連線更新」，且為最新交易日，先同步清單（全市場也批次處理，不再因 >150 檔被靜默跳過）
+            if auto_update_ui and screen_target_date is None and len(targets) > 0:
+                sync_status = st.empty()
+                sync_prog = st.progress(0.0)
+                sync_status.caption(f"🔄 正在連線同步 {len(targets):,} 檔最新日K資料...")
+                _jh_fast_stage1_download(targets, start_date, progress_bar=sync_prog, status_box=sync_status)
+                sync_prog.empty()
+                sync_status.empty()
                 st.cache_data.clear()
+                local_cached_set = _get_local_cached_ticker_set()
 
-            # 決定本次掃描策略設定（僅建構一次，避免迴圈內重複複製）
             scan_cfg = dataclasses.replace(strat_cfg, entry_type="CURATED_S3_S6") if only_curated_sig else strat_cfg
             scan_engine = JHStrategyEngine(scan_cfg)
             use_m10_s = bool(strat_cfg.exit_ma10)
@@ -2722,12 +2766,18 @@ def main() -> None:
                     return True, f"跌破停損({bstp:.2f})"
                 return False, ""
 
-            def _scan_one_ticker(sid: str) -> Tuple[Optional[Dict[str, Any]], Optional[Tuple[str, float, str]], Optional[str]]:
+            def _scan_one_ticker(sid: str) -> Tuple[str, Optional[Dict[str, Any]], Optional[Tuple[str, float, str]], Optional[str]]:
+                """回傳 (status_tag, row_dict, candidate_info, err_msg)。"""
                 try:
-                    # 階段二純本機快取優先，大幅加速全市場掃描
-                    if not auto_update_ui and not quick_cache_vol_ok(sid, float(min_lots_ui)):
-                        return None, None, None
+                    if (not auto_update_ui) and (sid not in local_cached_set):
+                        return "no_cache", None, None, None
+                    # 僅當使用者明確勾選「純本機均量初篩加速」才執行預篩，絕不私下跳過
+                    if use_fast_vol_prefilter and (not auto_update_ui) and min_lots_ui > 0:
+                        if not quick_cache_vol_ok(sid, float(min_lots_ui)):
+                            return "low_vol", None, None, None
+
                     m_type_s = mkt_map.get(sid, "twse")
+                    # 步驟一或前置同步已完成下載，分析階段直接讀本機快取以達最高併發速度
                     try:
                         df_s = _analyze_stock_core(
                             sid,
@@ -2735,7 +2785,7 @@ def main() -> None:
                             pivot_n,
                             min_swing_pct,
                             adjust_split=adjust_split,
-                            allow_online_sync=auto_update_ui,
+                            allow_online_sync=False,
                             market_type=m_type_s,
                             cutoff_date=cutoff_str,
                         )
@@ -2753,14 +2803,14 @@ def main() -> None:
                     if cutoff_str is not None and not df_s.empty:
                         df_s = df_s[df_s.index.strftime("%Y-%m-%d") <= cutoff_str]
                     if df_s.empty or len(df_s) < 20:
-                        return None, None, None
+                        return "short", None, None, None
 
                     df_s = scan_engine.apply_signals(df_s)
                     lt = df_s.iloc[-1]
                     prev_bar = df_s.iloc[-2] if len(df_s) >= 2 else lt
                     vma_lots = round(float(lt.get("vma20", 0) or 0), 1)
-                    if vma_lots < float(min_lots_ui):
-                        return None, None, None
+                    if min_lots_ui > 0 and vma_lots < float(min_lots_ui):
+                        return "low_vol", None, None, None
 
                     ma20_now = float(lt.get("ma20", 0) or 0)
                     close_now_s = float(lt["close"])
@@ -2777,9 +2827,9 @@ def main() -> None:
                     cand_info = (sid, tot, nmap.get(sid, "")) if cutoff_str is not None else None
 
                     if only_curated_sig and not (sig_today or sig_yest or (include_nextday_sell and fresh_sell)):
-                        return None, cand_info, None
+                        return "filtered", None, cand_info, None
                     if tot < float(min_score_ui) and not (include_nextday_sell and fresh_sell):
-                        return None, cand_info, None
+                        return "filtered", None, cand_info, None
 
                     if sig_yest and not sig_today:
                         rsn_txt = str(prev_bar.get("entry_reason", "精選組合")).strip()
@@ -2800,7 +2850,7 @@ def main() -> None:
                     if not sname or sname == sid:
                         sname = _tm.resolve_stock_name(sid)
 
-                    return {
+                    return "matched", {
                         "股票代號": sid,
                         "股票名稱": sname,
                         "明日開盤操作建議": next_act,
@@ -2816,15 +2866,16 @@ def main() -> None:
                         "防守停損": round(stp_now, 2),
                     }, cand_info, None
                 except Exception as err:
-                    return None, None, f"{sid}: {err}"
+                    return "error", None, None, f"{sid}: {err}"
 
-            # 階段二：60 檔分批、12 執行緒高併發掃描（取代原本單執行緒迴圈）
+            # 高併發純本機掃描（60 檔分批、12 執行緒）並完整統計各階段篩選漏斗
             rows: List[Dict[str, Any]] = []
             scan_errs: List[str] = []
+            stat_counts = {"matched": 0, "filtered": 0, "low_vol": 0, "no_cache": 0, "short": 0, "error": 0}
             total_t = len(targets)
             done_t = 0
             chunk_sz = 60
-            prog = st.progress(0.0, text=f"⚡ 準備併發掃描 {total_t} 檔標的...")
+            prog = st.progress(0.0, text=f"⚡ 準備併發掃描 {total_t:,} 檔標的...")
 
             for start_i in range(0, total_t, chunk_sz):
                 batch = targets[start_i : start_i + chunk_sz]
@@ -2832,10 +2883,11 @@ def main() -> None:
                 try:
                     fmap_scan = {ex_scan.submit(_scan_one_ticker, s): s for s in batch}
                     try:
-                        for fut in _cf.as_completed(fmap_scan, timeout=30.0):
+                        for fut in _cf.as_completed(fmap_scan, timeout=40.0):
                             done_t += 1
                             try:
-                                row_out, cand_info, err_msg = fut.result(timeout=6.0)
+                                tag, row_out, cand_info, err_msg = fut.result(timeout=6.0)
+                                stat_counts[tag] = stat_counts.get(tag, 0) + 1
                                 if cand_info is not None:
                                     _sext.record_candidate(*cand_info)
                                 if row_out is not None:
@@ -2843,22 +2895,41 @@ def main() -> None:
                                 if err_msg:
                                     scan_errs.append(err_msg)
                             except Exception as e:
+                                stat_counts["error"] += 1
                                 scan_errs.append(f"{fmap_scan[fut]}: {e.__class__.__name__}")
                     except _cf.TimeoutError:
                         rem = [s for f, s in fmap_scan.items() if not f.done()]
                         done_t = min(total_t, start_i + len(batch))
+                        stat_counts["error"] += len(rem)
                         scan_errs.extend(f"{s}: 逾時略過" for s in rem)
                 finally:
                     ex_scan.shutdown(wait=False, cancel_futures=True)
 
+                analyzed_now = stat_counts["matched"] + stat_counts["filtered"] + stat_counts["low_vol"]
                 prog.progress(
                     min(1.0, done_t / max(1, total_t)),
-                    text=f"⚡ 併發掃描中 ({done_t}/{total_t})，已篩出 {len(rows)} 檔",
+                    text=f"⚡ 併發掃描中 ({done_t:,}/{total_t:,})｜已分析 {analyzed_now:,} 檔｜符合條件 {len(rows):,} 檔",
                 )
 
             prog.empty()
+
+            # 完整掃描統計明細（透明呈現每一檔去向）
+            analyzed_total = stat_counts["matched"] + stat_counts["filtered"] + stat_counts["low_vol"]
+            vol_passed = stat_counts["matched"] + stat_counts["filtered"]
+            summary_detail = (
+                f"目標名單 **{total_t:,}** 檔 → 成功分析 **{analyzed_total:,}** 檔"
+                f"（均量達標 **{vol_passed:,}** 檔、低於均量 **{stat_counts['low_vol']:,}** 檔）"
+                f"→ 最終符合評分與訊號條件 **{len(rows):,}** 檔"
+            )
+            st.info(f"📊 **本次掃描完整統計**：{summary_detail}")
+
+            if stat_counts["no_cache"] > 0:
+                st.warning(
+                    f"⚠️ 本次有 **{stat_counts['no_cache']:,}** 檔因本機尚未下載資料而被略過。"
+                    "請點擊上方「📥 步驟一：僅補下載尚未快取的標的」即可將全市場所有股票完整納入掃描！"
+                )
             if scan_errs:
-                with st.expander(f"ℹ️ 已自動略過 {len(scan_errs)} 檔無資料或下市標的", expanded=False):
+                with st.expander(f"ℹ️ 已自動略過 {len(scan_errs)} 檔無資料、下市或逾時標的", expanded=False):
                     st.caption("；".join(scan_errs[:80]))
 
             rank_df = pd.DataFrame(rows).sort_values("100分制評分", ascending=False).reset_index(drop=True) if rows else pd.DataFrame()
@@ -2866,14 +2937,14 @@ def main() -> None:
                 rank_df = _tm.enrich_forward_perf(rank_df)
 
             if rank_df.empty:
-                st.warning("無符合篩選門檻的標的，請調低評分門檻或檢查網路連線。")
+                st.warning("無符合篩選門檻的標的，可嘗試調低「最低技術評分」或「最低 20 日均量」，或取消「僅列出買進訊號標的」。")
                 if cutoff_str is not None:
                     _sext.render_zero_match(min_score_ui)
             else:
                 Path("data/reports").mkdir(parents=True, exist_ok=True)
                 out_csv = Path(f"data/reports/JH_Screener_{rank_df['資料日期'].max()}.csv")
                 rank_df.to_csv(out_csv, index=False, encoding="utf-8-sig")
-                banner_msg = f"掃描完成！共篩選出 {len(rank_df)} 檔合格標的（報告已自動存檔至 `{out_csv}`）。"
+                banner_msg = f"掃描完成！共分析 {analyzed_total:,}/{total_t:,} 檔，篩選出 {len(rank_df):,} 檔合格標的（報告已存檔至 `{out_csv}`）。"
                 _sext.save_scan_cache(rank_df, banner=banner_msg)
                 st.success(banner_msg)
 
