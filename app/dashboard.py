@@ -2652,6 +2652,8 @@ def main() -> None:
 
         st.markdown("---")
         st.markdown("#### ② 設定篩選條件並執行掃描")
+        entry_short = entry_label.split("（")[0] if "（" in entry_label else entry_label
+        st.info(f"🎯 **目前套用進場策略（完全同步左側邊欄設定）**：`{entry_label}`")
 
         # 清楚二選一的資料來源模式
         data_fetch_mode = st.radio(
@@ -2677,11 +2679,11 @@ def main() -> None:
         )
 
         cur_c1, cur_c2 = st.columns(2)
-        only_curated_sig = cur_c1.checkbox(
-            "🎯 僅列出買進訊號標的（精選策略三＋六／隔日站穩MA20）",
+        only_entry_sig = cur_c1.checkbox(
+            f"🎯 僅列出觸發「{entry_short}」買進訊號標的",
             value=False,
             key="screener_only_curated_sig",
-            help="未勾選：列出所有符合評分與均量門檻的標的並由高到低排行；勾選：僅保留今日／昨日觸發精選買訊之標的。",
+            help="未勾選：列出所有符合評分與均量門檻的標的，並依左側所選策略標註買賣／觀察訊號；勾選：僅保留今日觸發左側所選策略買訊（或昨日買訊且今日站穩 MA20）之標的。",
         )
         include_nextday_sell = cur_c2.checkbox(
             "🚨 同時列出「明日開盤賣出警戒」標的",
@@ -2743,8 +2745,9 @@ def main() -> None:
                 st.cache_data.clear()
                 local_cached_set = _get_local_cached_ticker_set()
 
-            scan_cfg = dataclasses.replace(strat_cfg, entry_type="CURATED_S3_S6") if only_curated_sig else strat_cfg
-            scan_engine = JHStrategyEngine(scan_cfg)
+            # 嚴格依據左側邊欄選擇的進出場策略設定執行（不再私下覆寫為固定策略）
+            scan_engine = JHStrategyEngine(strat_cfg)
+            require_ma20_today = strat_cfg.entry_type == "CURATED_S3_S6"
             use_m10_s = bool(strat_cfg.exit_ma10)
             use_m20_s = bool(strat_cfg.exit_ma20)
             use_plo_s = bool(strat_cfg.exit_swing_low)
@@ -2816,7 +2819,7 @@ def main() -> None:
                     close_now_s = float(lt["close"])
                     stp_now = _jh_effective_stop(close_now_s, float(lt.get("suggested_stop_loss", 0) or 0), fixed_sl)
                     above_ma20 = (ma20_now <= 0) or (close_now_s >= ma20_now)
-                    sig_today = bool(lt.get("entry_signal", False)) and above_ma20
+                    sig_today = bool(lt.get("entry_signal", False)) and (above_ma20 if require_ma20_today else True)
                     sig_yest = (len(df_s) >= 2) and bool(prev_bar.get("entry_signal", False)) and above_ma20
 
                     exit_today, exit_rsn_s = _chk_bar_exit(lt)
@@ -2826,17 +2829,17 @@ def main() -> None:
                     tot, *_ = _calc_jh_dynamic_scores(df_s, fixed_sl)
                     cand_info = (sid, tot, nmap.get(sid, "")) if cutoff_str is not None else None
 
-                    if only_curated_sig and not (sig_today or sig_yest or (include_nextday_sell and fresh_sell)):
+                    if only_entry_sig and not (sig_today or sig_yest or (include_nextday_sell and fresh_sell)):
                         return "filtered", None, cand_info, None
                     if tot < float(min_score_ui) and not (include_nextday_sell and fresh_sell):
                         return "filtered", None, cand_info, None
 
                     if sig_yest and not sig_today:
-                        rsn_txt = str(prev_bar.get("entry_reason", "精選組合")).strip()
+                        rsn_txt = str(prev_bar.get("entry_reason") or entry_short).strip()
                         next_act = "🔴 明日開盤買進（昨日買訊＋今日站穩MA20）"
                         sig_label = f"✅ 昨日觸發({rsn_txt})/今日站穩MA20"
                     elif sig_today:
-                        rsn_txt = str(lt.get("entry_reason", "精選組合")).strip()
+                        rsn_txt = str(lt.get("entry_reason") or entry_short).strip()
                         next_act = "🔴 明日開盤買進（今日新觸發，留意開盤站穩MA20）"
                         sig_label = f"🔴 今日觸發({rsn_txt})/待明日確認"
                     elif exit_today:
@@ -2917,6 +2920,7 @@ def main() -> None:
             analyzed_total = stat_counts["matched"] + stat_counts["filtered"] + stat_counts["low_vol"]
             vol_passed = stat_counts["matched"] + stat_counts["filtered"]
             summary_detail = (
+                f"套用策略：**{entry_short}**｜"
                 f"目標名單 **{total_t:,}** 檔 → 成功分析 **{analyzed_total:,}** 檔"
                 f"（均量達標 **{vol_passed:,}** 檔、低於均量 **{stat_counts['low_vol']:,}** 檔）"
                 f"→ 最終符合評分與訊號條件 **{len(rows):,}** 檔"
