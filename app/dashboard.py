@@ -268,7 +268,11 @@ def _jh_repair_flat_bars(
     m_type: str = "twse",
     allow_online: bool = True,
 ) -> pd.DataFrame:
-    """修復近 40 日內異常一字線（開高低收相同且成交量 > 20 張）。"""
+    """
+    修復近 40 日內異常一字線（開高低收完全相同且成交量 > 20 張），
+    但嚴格排除「真實漲停／跌停一字鎖死（漲跌幅 >= 8.5%）」以及「未連網時的最後一根最新交易日 K 棒」，
+    避免將漲停股或最新收盤價誤蓋成前一日收盤價導致漲跌幅變成 0%。
+    """
     if df is None or df.empty or len(df) < 3:
         return df
     if not all(k in df.columns for k in ("open", "high", "low", "close")):
@@ -285,8 +289,19 @@ def _jh_repair_flat_bars(
         if "volume" in sub.columns
         else pd.Series(100.0, index=sub.index)
     )
+    prev_c_all = pd.to_numeric(out["close"], errors="coerce").shift(1).reindex(sub.index)
+    abs_chg = ((c_s - prev_c_all) / prev_c_all.replace(0, np.nan)).abs().fillna(0.0)
 
-    flat_mask = (o_s > 0) & (c_s > 0) & ((h_s - l_s).abs() < 1e-6) & ((o_s - c_s).abs() < 1e-6) & (v_s > 20.0)
+    # 排除台股漲跌停鎖死一字線（單日漲跌幅約 8.5%~11.5% 屬真實 ±10% 鎖死，絕不可覆蓋）
+    is_limit_lock = (abs_chg >= 0.085) & (abs_chg <= 0.115)
+    flat_mask = (
+        (o_s > 0)
+        & (c_s > 0)
+        & ((h_s - l_s).abs() < 1e-6)
+        & ((o_s - c_s).abs() < 1e-6)
+        & (v_s > 20.0)
+        & (~is_limit_lock)
+    )
     if not flat_mask.any():
         return out
 
@@ -318,6 +333,7 @@ def _jh_repair_flat_bars(
                     if yh > yl:
                         rep_map[ds] = (yo, yh, yl, yc)
 
+    last_pos = len(out) - 1
     for b_idx in sub.index[flat_mask]:
         bds = b_idx.strftime("%Y-%m-%d")
         if bds in rep_map:
@@ -327,10 +343,11 @@ def _jh_repair_flat_bars(
                 if rc in out.columns:
                     out.loc[b_idx, rc] = rv
         else:
+            # 未連網取到外部真實四價時，僅平滑修復中間歷史異常棒，絕不將最後一日收盤價改寫為昨收
             pos = out.index.get_loc(b_idx)
-            if isinstance(pos, int) and pos > 0:
+            if isinstance(pos, int) and 0 < pos < last_pos:
                 p_close = float(out["close"].iloc[pos - 1])
-                n_open = float(out["open"].iloc[pos + 1]) if (pos + 1 < len(out)) else p_close
+                n_open = float(out["open"].iloc[pos + 1])
                 out.loc[b_idx, ["open", "high", "low", "close"]] = [
                     p_close,
                     max(p_close, n_open),
@@ -505,7 +522,7 @@ def load_and_analyze_stock(
     min_swing_pct: float,
     adjust_split: bool = True,
     allow_online_sync: bool = True,
-    _v: int = 16,
+    _v: int = 17,
     _sync_ver: int = 0,
 ) -> pd.DataFrame:
     stock_list = _get_stock_list_cached()
