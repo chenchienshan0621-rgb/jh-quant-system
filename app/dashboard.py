@@ -2980,7 +2980,12 @@ def main() -> None:
                         mc2.metric("基準日至今上漲勝率", f"{(win_cnt / len(valid_rets)) * 100:.1f}% ({win_cnt}/{len(valid_rets)}檔)")
                         mc3.metric("期間最強表現標的", f"{best_row['股票代號']} ({float(best_row['基準日至今漲跌(%)']):+.2f}%)")
 
-                st.dataframe(rank_df, hide_index=True, width="stretch")
+                st.dataframe(
+                    rank_df,
+                    hide_index=True,
+                    width="stretch",
+                    column_config=_sext.screener_column_config(rank_df),
+                )
                 csv_bytes = rank_df.to_csv(index=False, encoding="utf-8-sig").encode("utf-8-sig")
                 st.download_button(
                     label="📥 下載本次選股排行榜 CSV 報表",

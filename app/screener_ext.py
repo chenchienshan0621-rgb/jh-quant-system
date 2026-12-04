@@ -96,6 +96,26 @@ def inspect_locals(loc: dict) -> None:
             break
 
 
+def screener_column_config(df: pd.DataFrame) -> Dict[str, object]:
+    """統一選股排行榜數值欄位格式（維持數值排序功能，漲跌幅強制顯示兩位小數）。"""
+    cfg: Dict[str, object] = {}
+    if df is None or not isinstance(df, pd.DataFrame):
+        return cfg
+    pct_cols = ("漲跌幅(%)", "5日後漲跌(%)", "20日後漲跌(%)", "基準日至今漲跌(%)")
+    price_cols = ("收盤價", "防守停損", "基準日收盤", "最新收盤")
+    score_cols = ("100分制評分", "技術總分", "技術評分")
+    for col in pct_cols:
+        if col in df.columns:
+            cfg[col] = st.column_config.NumberColumn(col, format="%.2f%%")
+    for col in price_cols:
+        if col in df.columns:
+            cfg[col] = st.column_config.NumberColumn(col, format="%.2f")
+    for col in score_cols:
+        if col in df.columns:
+            cfg[col] = st.column_config.NumberColumn(col, format="%.1f")
+    return cfg
+
+
 def render_zero_match(min_score_val: int = 0) -> None:
     pool = _ALL_SCORES if _ALL_SCORES else _BACKUP_SCORES
     if _CUTOFF is not None:
@@ -133,7 +153,8 @@ def render_zero_match(min_score_val: int = 0) -> None:
         for i, it in enumerate(top_items, 1)
     ])
     st.info(f"💡 目前門檻無完全達標標的，以下自動列出基準日技術評分最高的前 {len(fb_df)} 名候選股供參考：")
-    st.dataframe(_tm.enrich_forward_perf(fb_df), width="stretch", hide_index=True)
+    fb_enriched = _tm.enrich_forward_perf(fb_df)
+    st.dataframe(fb_enriched, width="stretch", hide_index=True, column_config=screener_column_config(fb_enriched))
 
 
 def begin_scan(pure_hist: bool = False) -> None:
@@ -223,7 +244,7 @@ def render_cached_scan() -> None:
         else:
             st.success(cache["banner"])
 
-    st.dataframe(df, width="stretch", hide_index=True)
+    st.dataframe(df, width="stretch", hide_index=True, column_config=screener_column_config(df))
     fname = cache.get("from_disk") or (
         f"JH_Screener_TM_{c_cut}.csv" if c_cut else f"JH_Screener_{datetime.now().strftime('%Y-%m-%d')}.csv"
     )
