@@ -2073,10 +2073,63 @@ def render_portfolio_correlation_module(default_days: int = 180) -> None:
     st.plotly_chart(fig_curve)
 
 
+def _inject_switch_to_tab1_script(uid: str) -> None:
+    """當使用者在選股排行榜點選股票時，自動切換回「📊 個股技術診斷與K線」分頁並捲動至頁頂。"""
+    components.html(
+        f"""<!-- switch_tab1_{uid} --><script>
+        (function() {{
+            const pWin = window.parent;
+            const pDoc = pWin.document;
+            function goTab1() {{
+                const tabs = pDoc.querySelectorAll('button[data-baseweb="tab"]');
+                if (!tabs || tabs.length === 0) return false;
+                let target = tabs[0];
+                for (let i = 0; i < tabs.length; i++) {{
+                    const txt = (tabs[i].innerText || tabs[i].textContent || '').trim();
+                    if (txt.indexOf('個股技術診斷') !== -1) {{
+                        target = tabs[i];
+                        break;
+                    }}
+                }}
+                if (target.getAttribute('aria-selected') !== 'true') {{
+                    target.click();
+                }}
+                ['[data-testid="stMain"]', '[data-testid="stAppViewContainer"]', 'section.main'].forEach(function(sel) {{
+                    const el = pDoc.querySelector(sel);
+                    if (el && typeof el.scrollTo === 'function') {{
+                        el.scrollTo({{ top: 0, behavior: 'smooth' }});
+                    }}
+                }});
+                pWin.scrollTo({{ top: 0, behavior: 'smooth' }});
+                return true;
+            }}
+            goTab1();
+            setTimeout(goTab1, 80);
+            setTimeout(goTab1, 260);
+            setTimeout(goTab1, 520);
+        }})();
+        </script>""",
+        height=0,
+    )
+
+
 # ==========================================
 # 主程式儀表板
 # ==========================================
 def main() -> None:
+    # 處理來自選股排行榜／背景健檢清單的「點選個股跳轉」請求（必須在側邊欄元件建立前更新 session_state）
+    pending_jump = st.session_state.pop("_jh_pending_jump_sid", None)
+    if pending_jump:
+        jump_sid = str(pending_jump).strip().upper()
+        if jump_sid:
+            wl_pre = _load_watchlist()
+            wl_ids_pre = {str(x["id"]).strip().upper() for x in wl_pre if x.get("id")}
+            st.session_state["jh_active_stock"] = jump_sid
+            st.session_state["jh_in_ver"] = int(st.session_state.get("jh_in_ver", 0)) + 1
+            st.session_state["jh_wl_picker"] = jump_sid if jump_sid in wl_ids_pre else ""
+            st.session_state["_jh_force_fetch_sid"] = jump_sid
+            st.session_state["_jh_switch_to_tab1"] = True
+
     st.markdown(
         """<style>
         @media (max-width: 768px) {
@@ -2328,7 +2381,16 @@ def main() -> None:
                 )
                 st.info("⚡ 已在背景啟動觀察名單健檢，切換個股 K 線不會中斷")
             if bg_snap["results"]:
-                st.dataframe(bg_snap["results"], width="stretch", hide_index=True)
+                bg_df = pd.DataFrame(bg_snap["results"])
+                ev_bg = st.dataframe(
+                    bg_df,
+                    key="_jh_bg_scan_tbl",
+                    width="stretch",
+                    hide_index=True,
+                    on_select="rerun",
+                    selection_mode="single-row",
+                )
+                _sext._handle_table_row_jump(ev_bg, bg_df, "bg_scan")
 
         if st.button("🔄 立即抓取今日最新K線", width="stretch"):
             _sext.quick_sync_active(active_stock_id=stock_id)
@@ -2933,7 +2995,7 @@ def main() -> None:
 
             prog.empty()
 
-            # 完整掃描統計明細（透明呈現每一檔去向）
+            # 完整掃描統計明細（交由統一的 render_cached_scan 渲染，確保點選任一列皆能穩定觸發跳轉）
             analyzed_total = stat_counts["matched"] + stat_counts["filtered"] + stat_counts["low_vol"]
             vol_passed = stat_counts["matched"] + stat_counts["filtered"]
             summary_detail = (
@@ -2942,7 +3004,6 @@ def main() -> None:
                 f"（均量達標 **{vol_passed:,}** 檔、低於均量 **{stat_counts['low_vol']:,}** 檔）"
                 f"→ 最終符合評分與訊號條件 **{len(rows):,}** 檔"
             )
-            st.info(f"📊 **本次掃描完整統計**：{summary_detail}")
 
             if stat_counts["no_cache"] > 0:
                 st.warning(
@@ -2958,44 +3019,44 @@ def main() -> None:
                 rank_df = _tm.enrich_forward_perf(rank_df)
 
             if rank_df.empty:
-                st.warning("無符合篩選門檻的標的，可嘗試調低「最低技術評分」或「最低 20 日均量」，或取消「僅列出買進訊號標的」。")
+                has_fallback = False
                 if cutoff_str is not None:
-                    _sext.render_zero_match(min_score_ui)
+                    has_fallback = _sext.render_zero_match(min_score_ui, summary_detail=summary_detail)
+                if not has_fallback:
+                    st.session_state["_jh_cache_cleared"] = True
+                    st.info(f"📊 **本次掃描完整統計**：{summary_detail}")
+                    st.warning("無符合篩選門檻的標的，可嘗試調低「最低技術評分」或「最低 20 日均量」，或取消「僅列出買進訊號標的」。")
             else:
                 Path("data/reports").mkdir(parents=True, exist_ok=True)
                 out_csv = Path(f"data/reports/JH_Screener_{rank_df['資料日期'].max()}.csv")
                 rank_df.to_csv(out_csv, index=False, encoding="utf-8-sig")
                 banner_msg = f"掃描完成！共分析 {analyzed_total:,}/{total_t:,} 檔，篩選出 {len(rank_df):,} 檔合格標的（報告已存檔至 `{out_csv}`）。"
-                _sext.save_scan_cache(rank_df, banner=banner_msg)
-                st.success(banner_msg)
 
+                tm_metrics = None
                 if cutoff_str is not None and not pure_hist and "基準日至今漲跌(%)" in rank_df.columns:
                     valid_rets = [float(r) for r in rank_df["基準日至今漲跌(%)"].dropna()]
                     if valid_rets:
                         avg_ret = sum(valid_rets) / len(valid_rets)
                         win_cnt = sum(1 for r in valid_rets if r > 0)
                         best_row = rank_df.loc[rank_df["基準日至今漲跌(%)"].idxmax()]
-                        mc1, mc2, mc3 = st.columns(3)
-                        mc1.metric("入選股平均報酬（基準日至今）", f"{avg_ret:+.2f}%")
-                        mc2.metric("基準日至今上漲勝率", f"{(win_cnt / len(valid_rets)) * 100:.1f}% ({win_cnt}/{len(valid_rets)}檔)")
-                        mc3.metric("期間最強表現標的", f"{best_row['股票代號']} ({float(best_row['基準日至今漲跌(%)']):+.2f}%)")
-
-                st.dataframe(
+                        tm_metrics = {
+                            "avg_ret": f"{avg_ret:+.2f}%",
+                            "win_rate": f"{(win_cnt / len(valid_rets)) * 100:.1f}% ({win_cnt}/{len(valid_rets)}檔)",
+                            "best": f"{best_row['股票代號']} ({float(best_row['基準日至今漲跌(%)']):+.2f}%)",
+                        }
+                _sext.save_scan_cache(
                     rank_df,
-                    hide_index=True,
-                    width="stretch",
-                    column_config=_sext.screener_column_config(rank_df),
-                )
-                csv_bytes = rank_df.to_csv(index=False, encoding="utf-8-sig").encode("utf-8-sig")
-                st.download_button(
-                    label="📥 下載本次選股排行榜 CSV 報表",
-                    data=csv_bytes,
-                    file_name=f"JH_Screener_{rank_df['資料日期'].max()}.csv",
-                    mime="text/csv",
+                    banner=banner_msg,
+                    summary_detail=summary_detail,
+                    tm_metrics=tm_metrics,
                 )
             _sext.set_cutoff(None)
 
         _sext.render_cached_scan()
+
+    # 若剛從排行榜點選個股跳轉，自動切回「📊 個股技術診斷與K線」並捲動至頁頂
+    if st.session_state.pop("_jh_switch_to_tab1", False):
+        _inject_switch_to_tab1_script(f"{stock_id}_{sync_ver}")
 
     # 下方獨立區塊：多檔相關性與投資組合配置回測
     render_portfolio_correlation_module(default_days=180)

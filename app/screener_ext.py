@@ -116,15 +116,47 @@ def screener_column_config(df: pd.DataFrame) -> Dict[str, object]:
     return cfg
 
 
-def render_zero_match(min_score_val: int = 0) -> None:
+def _extract_row_stock_id(df: pd.DataFrame, row_idx: int) -> str:
+    if df is None or df.empty or not (0 <= row_idx < len(df)):
+        return ""
+    code_col = next(
+        (c for c in df.columns if any(k in str(c) for k in ("股票代號", "代號", "代碼", "code", "Code", "ticker", "id"))),
+        None,
+    )
+    if not code_col:
+        return ""
+    return str(df.iloc[row_idx][code_col]).strip().upper()
+
+
+def _handle_table_row_jump(ev, df: pd.DataFrame, tbl_tag: str) -> None:
+    """當使用者在選股排行榜點選任一列股票時，觸發連動跳轉至「個股技術診斷與K線」並自動下載最新 K 線。"""
+    sel_rows = list(ev.selection.rows) if (ev is not None and getattr(ev, "selection", None) is not None) else []
+    state_key = f"_jh_last_sel_{tbl_tag}"
+    if not sel_rows:
+        st.session_state.pop(state_key, None)
+        return
+    row_idx = int(sel_rows[0])
+    if st.session_state.get(state_key) == row_idx:
+        return
+    picked_sid = _extract_row_stock_id(df, row_idx)
+    if not picked_sid:
+        return
+    st.session_state[state_key] = row_idx
+    st.session_state["_jh_pending_jump_sid"] = picked_sid
+    st.rerun()
+
+
+def render_zero_match(min_score_val: int = 0, summary_detail: str = "") -> bool:
     pool = _ALL_SCORES if _ALL_SCORES else _BACKUP_SCORES
+    tm_caption = ""
     if _CUTOFF is not None:
-        st.caption(
+        tm_caption = (
             f"📊 時光機回溯統計：基準日 {_CUTOFF}｜檢查 {_DIAG['checked']} 檔、"
             f"滿 20 日底稿 {_DIAG['valid']} 檔（不足 {_DIAG['short']} 檔）、完成評分 {len(pool)} 檔。"
         )
+        st.caption(tm_caption)
     if not pool:
-        return
+        return False
     norm_items = []
     for k, v in pool.items():
         if isinstance(v, dict):
@@ -136,7 +168,7 @@ def render_zero_match(min_score_val: int = 0) -> None:
         elif isinstance(v, numbers.Real) and not isinstance(v, bool):
             norm_items.append({"code": str(k), "name": "", "score": round(float(v), 1)})
     if not norm_items:
-        return
+        return False
     top_items = sorted(norm_items, key=lambda x: x["score"], reverse=True)[:15]
     u_names = {}
     u_file = Path("data/all_tw_stocks_universe.json")
@@ -152,9 +184,14 @@ def render_zero_match(min_score_val: int = 0) -> None:
         {"排名": i, "代號": it["code"], "名稱": it["name"] or u_names.get(it["code"], ""), "技術總分": it["score"]}
         for i, it in enumerate(top_items, 1)
     ])
-    st.info(f"💡 目前門檻無完全達標標的，以下自動列出基準日技術評分最高的前 {len(fb_df)} 名候選股供參考：")
     fb_enriched = _tm.enrich_forward_perf(fb_df)
-    st.dataframe(fb_enriched, width="stretch", hide_index=True, column_config=screener_column_config(fb_enriched))
+    save_scan_cache(
+        fb_enriched,
+        banner=f"💡 目前門檻無完全達標標的，以下自動列出基準日技術評分最高的前 {len(fb_enriched)} 名候選股供參考：",
+        is_fallback=True,
+        summary_detail=summary_detail,
+    )
+    return True
 
 
 def begin_scan(pure_hist: bool = False) -> None:
@@ -172,30 +209,39 @@ def _clear_scan_cache_cb() -> None:
     st.session_state["_jh_cache_cleared"] = True
 
 
-def save_scan_cache(df: pd.DataFrame, banner: str = "", is_fallback: bool = False) -> None:
+def save_scan_cache(
+    df: pd.DataFrame,
+    banner: str = "",
+    is_fallback: bool = False,
+    summary_detail: str = "",
+    tm_metrics: Optional[Dict[str, str]] = None,
+) -> None:
     if df is None or not isinstance(df, pd.DataFrame) or df.empty:
         return
     tz_tw = timezone(timedelta(hours=8))
     prev = st.session_state.get("_jh_last_scan") or {}
     c_cut = _tm.get_cutoff()
+    tbl_ver = int(st.session_state.get("_jh_scr_tbl_ver", 0)) + 1
+    st.session_state["_jh_scr_tbl_ver"] = tbl_ver
+    st.session_state.pop(f"_jh_last_sel_scr_{tbl_ver}", None)
     st.session_state["_jh_last_scan"] = {
         "df": df.copy(),
         "cutoff": c_cut,
         "pure_hist": bool(st.session_state.get("_jh_pure_hist_mode", False)),
         "scan_time": datetime.now(tz_tw).strftime("%Y-%m-%d %H:%M:%S"),
         "banner": banner or prev.get("banner", ""),
+        "summary_detail": summary_detail,
+        "tm_metrics": tm_metrics,
         "is_fallback": is_fallback,
         "from_disk": "",
+        "tbl_ver": tbl_ver,
     }
     st.session_state["_jh_cache_cleared"] = False
 
 
 def render_cached_scan() -> None:
     global _SCAN_ACTIVE, _JUST_SCANNED
-    if _JUST_SCANNED:
-        _JUST_SCANNED = False
-        _SCAN_ACTIVE = False
-        return
+    _JUST_SCANNED = False
     _SCAN_ACTIVE = False
     if st.session_state.get("_jh_cache_cleared"):
         return
@@ -215,13 +261,18 @@ def render_cached_scan() -> None:
                         if "基準交易日" in disk_df.columns and pd.notna(disk_df["基準交易日"].iloc[0])
                         else None
                     )
+                    tbl_ver = int(st.session_state.get("_jh_scr_tbl_ver", 0)) + 1
+                    st.session_state["_jh_scr_tbl_ver"] = tbl_ver
                     cache = {
                         "df": disk_df,
                         "cutoff": d_cut,
                         "scan_time": datetime.fromtimestamp(latest_csv.stat().st_mtime).strftime("%Y-%m-%d %H:%M:%S"),
                         "banner": f"📂 已自動載入最近一次存檔報表：`{latest_csv.name}`（共 {len(disk_df)} 檔）",
+                        "summary_detail": "",
+                        "tm_metrics": None,
                         "is_fallback": False,
                         "from_disk": latest_csv.name,
+                        "tbl_ver": tbl_ver,
                     }
                     st.session_state["_jh_last_scan"] = cache
             except Exception:
@@ -232,11 +283,15 @@ def render_cached_scan() -> None:
 
     df = cache["df"]
     c_cut = cache.get("cutoff")
+    tbl_ver = int(cache.get("tbl_ver") or st.session_state.get("_jh_scr_tbl_ver", 1))
     st.session_state["_jh_pure_hist_mode"] = bool(cache.get("pure_hist", False))
     mode_txt = f"時光機基準日 {c_cut}" if c_cut else "最新交易日"
     c_left, c_right = st.columns([5, 1])
-    c_left.caption(f"📌 **已暫存選股查詢結果**（掃描時間：{cache.get('scan_time', '')}｜模式：{mode_txt}）")
+    c_left.caption(f"📌 **選股排行榜結果**（掃描時間：{cache.get('scan_time', '')}｜模式：{mode_txt}）")
     c_right.button("🗑️ 清除暫存", key="_jh_clear_scan_cache", on_click=_clear_scan_cache_cb)
+
+    if cache.get("summary_detail"):
+        st.info(f"📊 **本次掃描完整統計**：{cache['summary_detail']}")
 
     if cache.get("banner"):
         if cache.get("is_fallback"):
@@ -244,7 +299,25 @@ def render_cached_scan() -> None:
         else:
             st.success(cache["banner"])
 
-    st.dataframe(df, width="stretch", hide_index=True, column_config=screener_column_config(df))
+    tm_m = cache.get("tm_metrics")
+    if isinstance(tm_m, dict) and tm_m:
+        mc1, mc2, mc3 = st.columns(3)
+        mc1.metric("入選股平均報酬（基準日至今）", tm_m.get("avg_ret", "-"))
+        mc2.metric("基準日至今上漲勝率", tm_m.get("win_rate", "-"))
+        mc3.metric("期間最強表現標的", tm_m.get("best", "-"))
+
+    st.caption("👆 **點擊清單任一列股票（左側勾選欄或該列），即可自動跳轉至「📊 個股技術診斷與K線」並下載最新 K 線圖**")
+    ev = st.dataframe(
+        df,
+        key=f"_jh_scr_tbl_{tbl_ver}",
+        width="stretch",
+        hide_index=True,
+        on_select="rerun",
+        selection_mode="single-row",
+        column_config=screener_column_config(df),
+    )
+    _handle_table_row_jump(ev, df, f"scr_{tbl_ver}")
+
     fname = cache.get("from_disk") or (
         f"JH_Screener_TM_{c_cut}.csv" if c_cut else f"JH_Screener_{datetime.now().strftime('%Y-%m-%d')}.csv"
     )
