@@ -844,16 +844,105 @@ def _get_local_cached_ticker_set() -> set:
     return found
 
 
+_UNFETCHABLE_TTL_SEC = 3 * 86400
+_UNIVERSE_CACHE_VER = 2
+
+
+def _load_unfetchable_tickers() -> set:
+    """讀取本機記錄之「已確認暫無行情源／下市」代號清單（3 天後自動過期重試）。"""
+    fp = Path("data/unfetchable_tickers.json")
+    if not fp.exists():
+        return set()
+    try:
+        raw = json.loads(fp.read_text(encoding="utf-8"))
+        items = raw.get("items", {}) if isinstance(raw, dict) else {}
+        now = time.time()
+        return {
+            str(k).strip().upper()
+            for k, ts in items.items()
+            if isinstance(ts, (int, float)) and (now - ts) < _UNFETCHABLE_TTL_SEC
+        }
+    except Exception:
+        return set()
+
+
+def _update_unfetchable_tickers(succeeded: List[str], failed: List[str]) -> None:
+    """批次下載後更新暫無行情源清單：下載成功者立即移除；僅在確認網路正常時才記錄失敗代號。"""
+    if not succeeded and not failed:
+        return
+    # 若本次全數失敗，先做 1 次 2330.TW 連網健康檢查，避免斷網時誤標所有股票為無資料
+    record_failed = list(failed)
+    if record_failed and not succeeded:
+        try:
+            probe = _HTTP_SESSION.get(
+                "https://query1.finance.yahoo.com/v8/finance/chart/2330.TW?range=5d&interval=1d",
+                timeout=4.0,
+            )
+            if probe.status_code != 200:
+                record_failed = []
+        except Exception:
+            record_failed = []
+
+    fp = Path("data/unfetchable_tickers.json")
+    now = time.time()
+    items: Dict[str, float] = {}
+    if fp.exists():
+        try:
+            raw = json.loads(fp.read_text(encoding="utf-8"))
+            if isinstance(raw, dict) and isinstance(raw.get("items"), dict):
+                items = {
+                    str(k).strip().upper(): float(ts)
+                    for k, ts in raw["items"].items()
+                    if isinstance(ts, (int, float)) and (now - float(ts)) < _UNFETCHABLE_TTL_SEC
+                }
+        except Exception:
+            items = {}
+
+    for sid in succeeded:
+        items.pop(str(sid).strip().upper(), None)
+    for sid in record_failed:
+        items[str(sid).strip().upper()] = now
+
+    try:
+        fp.parent.mkdir(parents=True, exist_ok=True)
+        tmp = fp.with_suffix(f".{threading.get_ident()}.tmp")
+        with DATA_IO_LOCK:
+            tmp.write_text(json.dumps({"ts": now, "items": items}, ensure_ascii=False), encoding="utf-8")
+            os.replace(tmp, fp)
+    except Exception:
+        pass
+
+
+def _load_official_name_map() -> Dict[str, str]:
+    fp = Path("data/official_stock_names.json")
+    if not fp.exists():
+        return {}
+    try:
+        raw = json.loads(fp.read_text(encoding="utf-8"))
+        if isinstance(raw, dict):
+            return {str(k).strip().upper(): str(v).strip() for k, v in raw.items() if v}
+    except Exception:
+        pass
+    return {}
+
+
 @st.cache_data(ttl=3600, show_spinner=False)
 def _get_full_tw_universe_cached() -> List[str]:
-    """快取完整台灣上市＋上櫃＋ETF 全市場清單（合併證交所、櫃買中心、FinMind 與本機快取）。"""
+    """
+    快取台灣「目前仍掛牌交易」的上市＋上櫃＋ETF 完整官方清單。
+    直接以證交所 OpenAPI 與櫃買中心 OpenAPI 現行名單為準，不再混入 FinMind 歷史已下市／清算標的。
+    """
     cache_path = Path("data/tw_all_tickers_cache.json")
     tickers = set()
 
     if cache_path.exists():
         try:
             cached = json.loads(cache_path.read_text(encoding="utf-8"))
-            if isinstance(cached, dict) and (time.time() - cached.get("ts", 0) < 7 * 86400):
+            if (
+                isinstance(cached, dict)
+                and cached.get("ver") == _UNIVERSE_CACHE_VER
+                and (time.time() - cached.get("ts", 0) < 24 * 3600)
+            ):
                 tks = cached.get("tickers", [])
                 if len(tks) > 500:
                     tickers.update(str(x).strip().upper() for x in tks if _TW_TICKER_RE.match(str(x).strip().upper()))
@@ -861,42 +950,53 @@ def _get_full_tw_universe_cached() -> List[str]:
             pass
 
     if len(tickers) <= 500:
-        urls = [
-            ("https://openapi.twse.com.tw/v1/opendata/t187ap03_L", "公司代號"),
-            ("https://www.twse.com.tw/exchangeReport/STOCK_DAY_ALL?response=json", None),
-            ("https://www.tpex.org.tw/openapi/v1/tpex_mainboard_quotes", "SecuritiesCompanyCode"),
+        official_urls = [
+            ("https://openapi.twse.com.tw/v1/exchangeReport/STOCK_DAY_ALL", "Code", "Name"),
+            ("https://openapi.twse.com.tw/v1/opendata/t187ap03_L", "公司代號", "公司簡稱"),
+            ("https://www.tpex.org.tw/openapi/v1/tpex_mainboard_quotes", "SecuritiesCompanyCode", "CompanyName"),
         ]
-        for url, key in urls:
+        official_names: Dict[str, str] = {}
+        for url, key, name_key in official_urls:
             try:
-                resp = _HTTP_SESSION.get(url, timeout=8.0)
+                resp = _HTTP_SESSION.get(url, timeout=10.0)
                 if resp.status_code != 200:
                     continue
                 js = resp.json()
                 if isinstance(js, list):
                     for row in js:
-                        if isinstance(row, dict) and key and row.get(key):
+                        if isinstance(row, dict) and row.get(key):
                             code = str(row[key]).strip().upper()
                             if _TW_TICKER_RE.match(code):
                                 tickers.add(code)
-                elif isinstance(js, dict) and isinstance(js.get("data"), list):
-                    for row in js["data"]:
-                        if row and len(row) > 0:
-                            code = str(row[0]).strip().upper()
-                            if _TW_TICKER_RE.match(code):
-                                tickers.add(code)
+                                nm = str(row.get(name_key) or "").strip()
+                                if nm and code not in official_names:
+                                    official_names[code] = nm
             except Exception:
                 continue
 
-        # 併入 FinMind 清單，確保上市櫃與 ETF 不遺漏
-        try:
-            slist = _get_stock_list_cached()
-            if not slist.empty and "stock_id" in slist.columns:
-                for x in slist["stock_id"].tolist():
-                    code = str(x).strip().upper()
-                    if _TW_TICKER_RE.match(code):
-                        tickers.add(code)
-        except Exception:
-            pass
+        # 儲存官方最新中文簡稱（讓剛上市股票與主動型 ETF 也能正確顯示中文名稱）
+        if official_names:
+            try:
+                nm_path = Path("data/official_stock_names.json")
+                nm_path.parent.mkdir(parents=True, exist_ok=True)
+                tmp_nm = nm_path.with_suffix(f".{threading.get_ident()}.tmp")
+                with DATA_IO_LOCK:
+                    tmp_nm.write_text(json.dumps(official_names, ensure_ascii=False), encoding="utf-8")
+                    os.replace(tmp_nm, nm_path)
+            except Exception:
+                pass
+
+        # 僅在官方 OpenAPI 皆無法連線（離線）時，才退回 FinMind 備援清單
+        if len(tickers) < 500:
+            try:
+                slist = _get_stock_list_cached()
+                if not slist.empty and "stock_id" in slist.columns:
+                    for x in slist["stock_id"].tolist():
+                        code = str(x).strip().upper()
+                        if _TW_TICKER_RE.match(code):
+                            tickers.add(code)
+            except Exception:
+                pass
 
         tickers.update(BLUE_CHIP_POOL)
         tickers.update(["0056", "00878", "00919", "00662", "2449", "2412", "3711", "2357", "3034"])
@@ -904,11 +1004,13 @@ def _get_full_tw_universe_cached() -> List[str]:
         if len(sorted_tks) > 100:
             try:
                 cache_path.parent.mkdir(parents=True, exist_ok=True)
+                tmp_u = cache_path.with_suffix(f".{threading.get_ident()}.tmp")
                 with DATA_IO_LOCK:
-                    cache_path.write_text(
-                        json.dumps({"ts": time.time(), "tickers": sorted_tks}, ensure_ascii=False),
+                    tmp_u.write_text(
+                        json.dumps({"ver": _UNIVERSE_CACHE_VER, "ts": time.time(), "tickers": sorted_tks}, ensure_ascii=False),
                         encoding="utf-8",
                     )
+                    os.replace(tmp_u, cache_path)
             except Exception:
                 pass
         return sorted_tks
@@ -921,8 +1023,10 @@ def _get_full_tw_scan_tickers(
     smart_prefilter: bool = False,
     include_etf: bool = False,
 ) -> List[str]:
-    universe = set(_get_full_tw_universe_cached()) | _get_local_cached_ticker_set()
-    res = sorted(universe - DELISTED_IDS, key=lambda x: (1 if x.startswith("00") else 0, x))
+    cached_set = _get_local_cached_ticker_set()
+    unfetchable_set = _load_unfetchable_tickers() - cached_set
+    universe = (set(_get_full_tw_universe_cached()) | cached_set) - DELISTED_IDS - unfetchable_set
+    res = sorted(universe, key=lambda x: (1 if x.startswith("00") else 0, x))
     if not include_etf:
         res = [t for t in res if not t.startswith("00")]
     if smart_prefilter and min_vol_lots > 0:
@@ -971,6 +1075,8 @@ def _jh_fast_stage1_download(
     ok_n = 0
     skip_n = 0
     done_n = 0
+    succeeded_ids: List[str] = []
+    failed_uncached_ids: List[str] = []
     chunk_sz = 50
 
     for start in range(0, total, chunk_sz):
@@ -980,18 +1086,24 @@ def _jh_fast_stage1_download(
             fmap = {ex.submit(_dl_one, s): s for s in batch}
             try:
                 for fut in _cf.as_completed(fmap, timeout=25.0):
+                    sid_done = fmap[fut]
                     done_n += 1
                     try:
                         if fut.result(timeout=4.0):
                             ok_n += 1
+                            succeeded_ids.append(sid_done)
                         else:
                             skip_n += 1
+                            if sid_done not in cached_set:
+                                failed_uncached_ids.append(sid_done)
                     except Exception:
                         skip_n += 1
+                        if sid_done not in cached_set:
+                            failed_uncached_ids.append(sid_done)
             except _cf.TimeoutError:
-                rem = sum(1 for f in fmap if not f.done())
-                done_n += rem
-                skip_n += rem
+                rem_ids = [s for f, s in fmap.items() if not f.done()]
+                done_n += len(rem_ids)
+                skip_n += len(rem_ids)
         finally:
             ex.shutdown(wait=False, cancel_futures=True)
 
@@ -1000,6 +1112,7 @@ def _jh_fast_stage1_download(
         if status_box is not None:
             status_box.caption(f"📥 已處理 {done_n} / {total} 檔（成功 {ok_n}、略過 {skip_n}）")
 
+    _update_unfetchable_tickers(succeeded_ids, failed_uncached_ids)
     return ok_n, skip_n
 
 
@@ -2693,11 +2806,17 @@ def main() -> None:
         scope_targets = [t for t in scope_targets if t not in DELISTED_IDS]
         cached_in_scope = [t for t in scope_targets if t in local_cached_set]
         missing_in_scope = [t for t in scope_targets if t not in local_cached_set]
+        excluded_unfetchable = sorted(_load_unfetchable_tickers() - local_cached_set)
 
         k1, k2, k3 = st.columns(3)
         k1.metric("📋 本次目標名單總數", f"{len(scope_targets):,} 檔")
         k2.metric("💾 本機已快取資料", f"{len(cached_in_scope):,} 檔")
         k3.metric("⏳ 尚未下載至本機", f"{len(missing_in_scope):,} 檔")
+
+        # 顯示前一次步驟一下載完成後的回饋訊息（避免被 st.rerun() 洗掉）
+        dl_fb = st.session_state.pop("_jh_dl_feedback", None)
+        if dl_fb:
+            st.success(dl_fb)
 
         # --- 步驟一：本機資料準備（永遠與上方所選範圍 100% 一致） ---
         if missing_in_scope:
@@ -2705,7 +2824,11 @@ def main() -> None:
                 f"💡 目前目標名單共 **{len(scope_targets):,}** 檔，其中 **{len(missing_in_scope):,}** 檔尚未下載至本機。"
                 "建議先點下方「📥 補下載未快取標的」補齊，再用「純本機極速掃描」即可完整納入所有股票！"
             )
-        dl_b1, dl_b2 = st.columns(2)
+        if excluded_unfetchable and scan_mode == "🌐 台灣全市場（上市＋上櫃）":
+            st.caption(
+                f"ℹ️ 已自動排除 **{len(excluded_unfetchable)}** 檔已下市、清算或暫無行情來源的標的（3 天後自動複查；如需立即重試請點右側「重整官方名單」）。"
+            )
+        dl_b1, dl_b2, dl_b3 = st.columns([2.2, 2.2, 1.1])
         btn_dl_missing = dl_b1.button(
             f"📥 步驟一：僅補下載尚未快取的 {len(missing_in_scope):,} 檔" if missing_in_scope else "✅ 本清單已全數下載至本機",
             key="jh_tab3_dl_missing",
@@ -2718,6 +2841,23 @@ def main() -> None:
             disabled=(len(scope_targets) == 0),
             width="stretch",
         )
+        btn_refresh_univ = dl_b3.button(
+            "🔁 重整官方名單",
+            key="jh_tab3_refresh_univ",
+            help="立即向證交所／櫃買中心 OpenAPI 重新同步最新上市櫃＋ETF 現役名單，並清除暫無資料快取。",
+            width="stretch",
+        )
+
+        if btn_refresh_univ:
+            for p_rm in (Path("data/tw_all_tickers_cache.json"), Path("data/unfetchable_tickers.json")):
+                try:
+                    if p_rm.exists():
+                        p_rm.unlink()
+                except Exception:
+                    pass
+            st.cache_data.clear()
+            st.session_state["_jh_dl_feedback"] = "✅ 已重新同步證交所／櫃買中心最新現役名單！"
+            st.rerun()
 
         if btn_dl_missing or btn_dl_all:
             dl_list = missing_in_scope if btn_dl_missing else scope_targets
@@ -2726,7 +2866,10 @@ def main() -> None:
             dl_status.caption(f"⏳ 開始批次下載／同步共 {len(dl_list):,} 檔標的（12 執行緒分批併發）...")
             ok_n, err_n = _jh_fast_stage1_download(dl_list, start_date, progress_bar=dl_prog, status_box=dl_status)
             st.cache_data.clear()
-            st.success(f"✅ 步驟一資料準備完成（共 {len(dl_list):,} 檔）：成功 {ok_n:,} 檔、略過/無資料 {err_n:,} 檔。請接著執行下方「步驟二」掃描！")
+            st.session_state["_jh_dl_feedback"] = (
+                f"✅ 步驟一資料準備完成（共 {len(dl_list):,} 檔）：成功下載／更新 {ok_n:,} 檔、略過／無行情來源 {err_n:,} 檔。"
+                "請接著執行下方「步驟二」掃描！"
+            )
             st.rerun()
 
         st.markdown("---")
@@ -2809,6 +2952,7 @@ def main() -> None:
             slist = _get_stock_list_cached()
             ncol = next((c for c in ("stock_name", "name") if c in slist.columns), None)
             nmap = dict(zip(slist["stock_id"].astype(str), slist[ncol].astype(str))) if (ncol and not slist.empty) else {}
+            nmap.update(_load_official_name_map())
             mkt_map = dict(zip(slist["stock_id"].astype(str), slist["type"].astype(str))) if ("type" in slist.columns and not slist.empty) else {}
 
             targets = list(scope_targets)
